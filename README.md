@@ -1,28 +1,46 @@
-# Cloudflare Workers Bidirectional PGP Pass-Through Email Router
+# Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD)
 
-A bidirectional Cloudflare Email Routing & Email Sending Worker built with **OpenPGP.js** (WebCrypto), **WKD (Web Key Directory)** key discovery + self-hosted WKD server, **sign/verify** support, and **binary-safe `Uint8Array`** MIME handling for 8bit attachments.
+A bidirectional Cloudflare Email Routing Worker using **OpenPGP.js** (WebCrypto), **Resend SMTPS (`smtp.resend.com:465`)** via native `cloudflare:sockets`, **WKD (Web Key Directory)** key discovery + self-hosted WKD server, and **binary-safe `Uint8Array`** 8bit MIME handling.
 
-## Features
+## How It Works
 
-- **Inbound Pass-Through + Encrypt**:
-  - Passes already-encrypted mail (`multipart/encrypted` or inline `-----BEGIN PGP MESSAGE-----`) straight through via `message.forward()` so original PGP and DKIM signatures remain untouched.
-  - Encrypts plaintext inbound mail into RFC 3156 `multipart/encrypted` using your public key (or per-recipient keys stored in `PGP_ROUTING_KV`).
-  - Verifies incoming RFC 3156 `multipart/signed` and inline cleartext signatures using the sender's public key discovered via **WKD**, stamping `X-PGP-Signature-Status` and `X-PGP-Signer-Fingerprint`.
-  - Fail-closed: never falls back to plaintext if encryption fails (throws so Cloudflare returns a 4xx temporary SMTP error for sender retry).
-- **Outbound Sign + WKD Encrypt**:
-  - **Authenticated HTTP API (`POST /send`)**: Discovers any recipient's OpenPGP public key via **WKD** (Advanced then Direct method, cached in KV), signs with your private key, and encrypts to the recipient's key. If no WKD key is found, either sends an RFC 3156 `multipart/signed` message (`OUTBOUND_REQUIRE_ENCRYPTION=false`) or fails closed with HTTP `422` (`OUTBOUND_REQUIRE_ENCRYPTION=true`).
-  - **Email-Triggered Outbound Relay**: Authorized senders listed in `ALLOWED_OUTBOUND_SENDERS` can send to `outbound@<RELAY_DOMAIN>` with an `X-PGP-Target-To: recipient@example.com` header to trigger the same WKD sign+encrypt pipeline.
-- **Built-in WKD Server (`GET /.well-known/openpgpkey/...`)**: Serves your binary OpenPGP public key on both Direct and Advanced WKD paths plus `/policy` with CORS enabled.
-- **Binary-Safe `Uint8Array` Handling**: Splits headers and body on raw byte boundaries and passes `Uint8Array` payloads directly to `openpgp.createMessage({ binary })` and `EmailMessage` `ReadableStream<Uint8Array>`, preserving 8bit non-UTF-8 attachments bit-for-bit.
+### 1. Outbound (Plaintext Email -> Sign + WKD Encrypt -> Arbitrary Recipient via Resend)
+Send a normal plaintext email from any mail client (Apple Mail, iCloud Mail, Gmail, etc.) to:
+
+```text
+out+<recipient-local>=<recipient-domain>@cf-bounce.example.com
+```
+
+For example, emailing `out+alice=example.com@cf-bounce.example.com` will:
+1. Verify your sender address is in `ALLOWED_OUTBOUND_SENDERS` **and** passed DMARC (or SPF+DKIM) in `Authentication-Results` (`REQUIRE_OUTBOUND_AUTH="true"`).
+2. Discover `alice@example.com`'s OpenPGP public key via **WKD** (Advanced then Direct method, cached in KV).
+3. Sign with your `PGP_PRIVATE_KEY` and encrypt to Alice's WKD key in **RFC 3156 `multipart/encrypted`** format (or send RFC 3156 `multipart/signed` if Alice has no WKD key and `OUTBOUND_REQUIRE_ENCRYPTION="false"`).
+4. Deliver the raw RFC 5322 PGP/MIME message to `alice@example.com` over **Resend SMTPS (`smtp.resend.com:465`)** using `cloudflare:sockets` (Resend's HTTP `/emails` API does not support custom raw `multipart/encrypted` MIME, whereas Resend SMTPS does—and works on the Workers Free plan!).
+
+You can also trigger outbound relay by emailing `outbound@cf-bounce.example.com` with an `X-PGP-Target-To: alice@example.com` header, or via the optional Bearer-authenticated `POST /send` HTTP API.
+
+### 2. Inbound (Signed/Encrypted Email -> Verify + Decrypt OR Retain Encryption -> Your Domain)
+External senders email `<user>@cf-bounce.example.com` (mapped dynamically to `<user>@example.com` via `INBOUND_TARGET_DOMAIN`, or overridden per-address in `PGP_ROUTING_KV`).
+
+Two inbound modes are supported globally (`INBOUND_MODE` in `wrangler.jsonc`) or per-recipient in KV (`inboundMode`):
+
+- **`decrypt_to_plaintext` (default)**:
+  - Verifies the sender's PGP signature (combined packet, nested `multipart/signed`, or inline cleartext) using their **WKD** public key.
+  - Decrypts `multipart/encrypted` or inline `-----BEGIN PGP MESSAGE-----` with your `PGP_PRIVATE_KEY` using binary-safe `Uint8Array` processing (8bit attachments survive bit-for-bit intact, and Protected `Subject` headers are restored).
+  - Forwards the decrypted **plaintext** message to your inbox on `example.com` via Resend SMTPS with `X-PGP-Decrypted: true`, `X-PGP-Signature-Status`, and `X-PGP-Signer-Fingerprint`.
+  - Already-plaintext mail (signed or unsigned) is forwarded directly via `message.forward()` with `X-PGP-Signature-Status` attached.
+- **`retain_encryption` (optional)**:
+  - Passes already-encrypted mail straight through via `message.forward()` untouched (`X-PGP-Decrypted: false`).
+  - Encrypts plaintext inbound mail to your `PGP_PUBLIC_KEY` and delivers it encrypted via Resend SMTPS.
+
+### 3. Built-in WKD Server (`GET /.well-known/openpgpkey/...`)
+Serves your binary OpenPGP public key on both Direct and Advanced WKD paths plus `/policy` with CORS enabled so external mail clients can auto-discover your key.
 
 ## Tailored Notes for Your Cloudflare Account
 
-Based on your live Cloudflare DNS and Email Routing inspection:
-
-1. **Keep apex iCloud Mail untouched**: Both `example.com` (`mx01/02.mail.icloud.com`) and `family.example` (`mx01/02.mail.business.icloud.com`) use iCloud Mail on their apex MX records. Do **not** enable apex Email Routing on either domain.
-2. **Use a dedicated subdomain**: `cf-bounce.example.com` already has Cloudflare Email MX (`route1/2/3.mx.cloudflare.net`), SPF (`include:_spf.mx.cloudflare.net ~all`), and DKIM (`cf-bounce._domainkey.example.com`) configured. You can use `cf-bounce.example.com` (or add a dedicated subdomain like `pgp.example.com`).
-3. **Verify your 5 pending destination addresses**: All five addresses added in Email Routing (`owner@external.example`, `fboniface@unr.edu`, `c.jeffersr@external.example`, `me@example.com`, `owner@family.example`) are currently unverified (`verified: null`). Click the verification link in each inbox before forwarding or sending to them.
-4. **Arbitrary external outbound recipients**: Sending via `send_email` to your own verified destination addresses is free on any plan. Sending outbound to arbitrary external recipients requires the **Workers Paid** plan with an onboarded Email Sending domain.
+- **Apex iCloud Mail stays untouched**: Both `example.com` and `family.example` run iCloud Mail on their apex MX records. Route this Worker on `cf-bounce.example.com` (already configured with Cloudflare Email MX/SPF/DKIM) or another dedicated subdomain.
+- **Verify your Resend domain**: Make sure the `RELAY_FROM` domain (e.g., `cf-bounce.example.com` or a Resend-verified subdomain) is verified in Resend so Resend SMTPS accepts `MAIL FROM`.
+- **Verify your 5 pending Cloudflare destination addresses**: Required only for native `message.forward()` paths (plain pass-through and `retain_encryption` pass-through).
 
 ## Quick Start
 
@@ -35,46 +53,26 @@ npm test
 ### Set Required Secrets
 
 ```bash
+npx wrangler secret put RESEND_API_KEY
 npx wrangler secret put PGP_PUBLIC_KEY < ./my-public-key.asc
 npx wrangler secret put PGP_PRIVATE_KEY < ./my-private-key.asc
 # Only if your private key is passphrase-protected:
 npx wrangler secret put PGP_PRIVATE_KEY_PASSPHRASE
-# Bearer token for POST /send:
+# Optional (only if using POST /send HTTP API):
 npx wrangler secret put OUTBOUND_API_TOKEN
 ```
 
-### Optional: Multi-Alias KV Routing & WKD Cache
+### Optional Per-Recipient `retain_encryption` Override in KV
 
 ```bash
 npx wrangler kv namespace create PGP_ROUTING_KV
-```
-
-Uncomment `kv_namespaces` in `wrangler.jsonc` with the returned ID. To add a per-alias route:
-
-```bash
 npx wrangler kv key put --binding PGP_ROUTING_KV \
-  "route:inbox@cf-bounce.example.com" \
-  '{"destination":"me@example.com","publicKeyArmored":"-----BEGIN PGP PUBLIC KEY BLOCK-----\n...","protectSubject":true}'
+  "route:vault@cf-bounce.example.com" \
+  '{"destination":"me@example.com","inboundMode":"retain_encryption","protectSubject":true}'
 ```
 
-### Deploy & Bind Email Routing
+### Deploy
 
 ```bash
 npx wrangler deploy
-```
-
-Then in Cloudflare Dashboard (**Compute > Email Service > Email Routing > Routing Rules**), point your chosen subdomain address (or catch-all on that subdomain) to **Send to a Worker -> `pgp-email-router`**.
-
-### Example Outbound API Call (`POST /send`)
-
-```bash
-curl -X POST https://pgp-email-router.<your-subdomain>.workers.dev/send \
-  -H "Authorization: Bearer $OUTBOUND_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "to": "recipient@example.com",
-    "subject": "Hello over WKD PGP",
-    "text": "Signed and automatically encrypted if WKD key exists.",
-    "protectSubject": true
-  }'
 ```
