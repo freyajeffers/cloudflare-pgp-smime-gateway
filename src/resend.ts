@@ -153,6 +153,10 @@ export function dotStuffMimeBytes(raw: Uint8Array): Uint8Array {
 /**
  * Minimal buffered line reader for SMTP responses over a Web Streams ReadableStream.
  */
+const MAX_SMTP_RESPONSE_BYTES = 65536;
+const MAX_SMTP_RESPONSE_LINES = 100;
+const MAX_SMTP_PAYLOAD_BYTES = 25 * 1024 * 1024;
+
 class SmtpResponseReader {
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private buffer = "";
@@ -182,12 +186,30 @@ class SmtpResponseReader {
           });
         }
         this.buffer += decoder.decode(value);
+        if (this.buffer.length > MAX_SMTP_RESPONSE_BYTES) {
+          throw new SmtpError({
+            code: 500,
+            retryable: false,
+            stage,
+            lines,
+            message: `SMTP server response exceeded ${MAX_SMTP_RESPONSE_BYTES} bytes during ${stage}`,
+          });
+        }
         nlIdx = this.buffer.indexOf("\n");
       }
 
       const line = this.buffer.slice(0, nlIdx).replace(/\r$/, "");
       this.buffer = this.buffer.slice(nlIdx + 1);
       lines.push(line);
+      if (lines.length > MAX_SMTP_RESPONSE_LINES) {
+        throw new SmtpError({
+          code: 500,
+          retryable: false,
+          stage,
+          lines: lines.slice(0, 10),
+          message: `SMTP server response exceeded ${MAX_SMTP_RESPONSE_LINES} lines during ${stage}`,
+        });
+      }
 
       // RFC 5321: final line of a reply has a space (or EOL) at index 3, e.g. "250 OK" vs "250-PIPELINING"
       if (line.length >= 3 && /^\d{3}(?: |$)/.test(line)) {
@@ -224,8 +246,10 @@ function assertSmtpCode(
 }
 
 function sanitizeEnvelopeAddress(addr: string): string {
-  const clean = addr.replace(/[\r\n<>]/g, "").trim();
-  if (!clean.includes("@")) {
+  const angleMatch = addr.match(/<([^<>\r\n\s]+@[^<>\r\n\s]+)>/);
+  const candidate = angleMatch ? angleMatch[1] : addr.trim();
+  const clean = candidate.replace(/[\x00-\x1f\x7f<>\s]/g, "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
     throw new Error(`Invalid SMTP envelope address: ${addr}`);
   }
   return clean;
@@ -238,6 +262,11 @@ async function sendSingleSmtpAttempt(
 ): Promise<{ smtpReply: string }> {
   const host = config.host || "smtp.resend.com";
   const port = config.port ?? 465;
+  if (port !== 465 && port !== 2465) {
+    throw new Error(
+      `Invalid SMTP port ${port}: only implicit TLS ports (465 or 2465) are supported`,
+    );
+  }
   const connectFn = config.connectImpl ?? connect;
   const mailFrom = sanitizeEnvelopeAddress(params.mailFrom);
   const rcptTo = sanitizeEnvelopeAddress(params.rcptTo);
@@ -311,6 +340,11 @@ async function sendSingleSmtpAttempt(
   } finally {
     reader.release();
     try {
+      await writer.abort().catch(() => {});
+    } catch {
+      // Ignore
+    }
+    try {
       writer.releaseLock();
     } catch {
       // Ignore
@@ -332,26 +366,36 @@ export async function sendRawEmailViaResendSmtp(
   params: SmtpSendParams,
   config: ResendSmtpConfig,
 ): Promise<{ smtpReply: string }> {
-  if (!config.apiKey) {
+  const trimmedApiKey = config.apiKey?.trim();
+  if (!trimmedApiKey) {
     throw new Error("RESEND_API_KEY secret is not configured");
+  }
+  if (!/^[\x21-\x7e]+$/.test(trimmedApiKey)) {
+    throw new Error("Invalid SMTP API key: contains non-ASCII or whitespace characters");
   }
 
   const payloadBytes = injectIdempotencyHeader(
     params.rawMimeBytes,
     params.idempotencyKey,
   );
+  if (payloadBytes.byteLength > MAX_SMTP_PAYLOAD_BYTES) {
+    throw new Error(
+      `Invalid SMTP payload size: ${payloadBytes.byteLength} bytes exceeds ${MAX_SMTP_PAYLOAD_BYTES}-byte wire limit`,
+    );
+  }
+  const normalizedConfig: ResendSmtpConfig = {
+    ...config,
+    apiKey: trimmedApiKey,
+  };
   const maxRetries = config.maxRetries ?? 1;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await sendSingleSmtpAttempt(params, config, payloadBytes);
+      return await sendSingleSmtpAttempt(params, normalizedConfig, payloadBytes);
     } catch (err) {
       lastErr = err;
-      const isRetryable =
-        err instanceof SmtpError
-          ? err.retryable
-          : !(err instanceof Error && err.message.startsWith("Invalid SMTP"));
+      const isRetryable = err instanceof SmtpError ? err.retryable : false;
 
       if (!isRetryable || attempt >= maxRetries) {
         throw err;

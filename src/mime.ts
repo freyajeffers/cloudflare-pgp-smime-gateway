@@ -8,6 +8,7 @@ const decoderAscii = new TextDecoder("latin1");
 const decoderUtf8 = new TextDecoder("utf-8", { fatal: false });
 
 export const CRLF = encoder.encode("\r\n");
+const CRLF_STR = "\r\n";
 export const CRLF_CRLF = encoder.encode("\r\n\r\n");
 
 /**
@@ -112,7 +113,7 @@ export function splitRawEmailBytes(raw: Uint8Array): {
  * Sanitizes a single-line header value to prevent CRLF header injection.
  */
 export function sanitizeHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, " ").trim();
+  return value.replace(/[\r\n]+/g, " ").replace(/[\x00-\x1f\x7f]+/g, "").trim();
 }
 
 /**
@@ -1078,6 +1079,7 @@ export function buildMultipartSignedEntityBytes(params: {
 export function wrapEntityWithRfc5322Headers(params: {
   fromHeader: string;
   toHeader: string;
+  ccHeader?: string | null;
   replyToHeader?: string;
   subjectHeader: string;
   dateHeader: string;
@@ -1090,6 +1092,7 @@ export function wrapEntityWithRfc5322Headers(params: {
   const headers: string[] = [
     `From: ${sanitizeHeaderValue(params.fromHeader)}`,
     `To: ${sanitizeHeaderValue(params.toHeader)}`,
+    ...(params.ccHeader ? [`Cc: ${sanitizeHeaderValue(params.ccHeader)}`] : []),
     `Subject: ${sanitizeHeaderValue(params.subjectHeader)}`,
     `Date: ${sanitizeHeaderValue(params.dateHeader)}`,
     `Message-ID: ${sanitizeHeaderValue(params.messageIdHeader)}`,
@@ -1128,6 +1131,7 @@ export function wrapEntityWithRfc5322Headers(params: {
 export function buildMultipartEncryptedEmailBytes(params: {
   fromHeader: string;
   toHeader: string;
+  ccHeader?: string | null;
   replyToHeader?: string;
   subjectHeader: string;
   dateHeader: string;
@@ -1141,6 +1145,7 @@ export function buildMultipartEncryptedEmailBytes(params: {
   const headers: string[] = [
     `From: ${sanitizeHeaderValue(params.fromHeader)}`,
     `To: ${sanitizeHeaderValue(params.toHeader)}`,
+    ...(params.ccHeader ? [`Cc: ${sanitizeHeaderValue(params.ccHeader)}`] : []),
     `Subject: ${sanitizeHeaderValue(params.subjectHeader)}`,
     `Date: ${sanitizeHeaderValue(params.dateHeader)}`,
     `Message-ID: ${sanitizeHeaderValue(params.messageIdHeader)}`,
@@ -1408,12 +1413,16 @@ function processLeafPartForToDirective(
   if (cte === "base64") {
     wasBase64 = true;
     try {
-      const decodedBytes = base64ToBytes(decoder.decode(split.bodyBytes));
+      const decodedBytes = base64ToBytes(decoderAscii.decode(split.bodyBytes));
       bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(decodedBytes);
     } catch {
       return { bytes: partBytes, stripped: false };
     }
-  } else if (cte === "7bit" || cte === "8bit" || cte === "binary" || cte === "quoted-printable") {
+  } else if (cte === "quoted-printable") {
+    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
+      decodeQuotedPrintableBytes(split.bodyBytes),
+    );
+  } else if (cte === "7bit" || cte === "8bit" || cte === "binary") {
     bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
   } else {
     return { bytes: partBytes, stripped: false };
@@ -1564,7 +1573,8 @@ export function extractAndStripFirstLineToDirective(
       const pCt = seg.partCt || "";
       if (
         pCt.startsWith("multipart/alternative") ||
-        pCt.startsWith("multipart/related")
+        pCt.startsWith("multipart/related") ||
+        pCt.startsWith("multipart/mixed")
       ) {
         const nested = extractAndStripFirstLineToDirective(seg.partBytes, depth + 1);
         if (nested) {
@@ -1962,7 +1972,8 @@ export function extractAndStripComposeDirectives(
       let updated = partBytes;
       if (
         partCt.startsWith("multipart/alternative") ||
-        partCt.startsWith("multipart/related")
+        partCt.startsWith("multipart/related") ||
+        partCt.startsWith("multipart/mixed")
       ) {
         const nested = extractAndStripComposeDirectives(partBytes, depth + 1);
         if (nested) {
@@ -2011,11 +2022,11 @@ export function extractAndStripComposeDirectives(
     : null;
 }
 
-
 /**
  * Injects RFC 9788 / Memory Hole protected headers (Subject, From, To, Autocrypt-Gossip)
  * into an existing binary-safe MIME entity and appends `; protected-headers="v1"` to
  * its top-level Content-Type header when `markProtectedHeadersV1` is true.
+ * Preserves folding on unrelated headers and avoids duplicating single-value headers.
  */
 export function injectProtectedHeadersIntoMimeEntity(
   entityBytes: Uint8Array,
@@ -2025,49 +2036,42 @@ export function injectProtectedHeadersIntoMimeEntity(
   if (protectedHeaders.length === 0) return entityBytes;
   const split = splitRawEmailBytes(entityBytes);
   if (!split.separator) {
-    const prefix = encoder.encode(`${protectedHeaders.join(CRLF)}${CRLF}`);
+    const prefix = encoder.encode(`${protectedHeaders.join(CRLF_STR)}${CRLF_STR}`);
     return concatBytes(prefix, entityBytes);
   }
 
-  let headerText = decoder.decode(split.headerBytes);
+  let headerText = decoderAscii.decode(split.headerBytes);
   if (markProtectedHeadersV1 && !/protected-headers\s*=/i.test(headerText)) {
-    const unfolded = headerText.replace(/
-?
-([ 	]+)/g, " ");
-    const lines = unfolded.split(/
-?
-/);
-    const updatedLines = lines.map((line) => {
-      if (/^content-type\s*:/i.test(line)) {
-        return `${line}; protected-headers="v1"`;
-      }
-      return line;
-    });
-    headerText = updatedLines.join(CRLF);
+    // Only unfold and append to the Content-Type header, preserving folding on all other headers
+    headerText = headerText.replace(
+      /(^|\r?\n)(content-type\s*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*)/i,
+      (_m, lead: string, ctBlock: string) => {
+        const cleaned = ctBlock.replace(/;\s*$/, "");
+        return `${lead}${cleaned}; protected-headers="v1"`;
+      },
+    );
   }
 
   const existingNames = new Set(
     headerText
-      .split(/
-?
-/)
+      .split(/\r?\n/)
+      .filter((l) => !/^[ \t]/.test(l))
       .map((l) => l.split(":")[0]?.trim().toLowerCase())
       .filter(Boolean),
   );
   const toPrepend = protectedHeaders.filter((h) => {
     const name = h.split(":")[0]?.trim().toLowerCase();
-    // Always allow multiple Autocrypt-Gossip headers; avoid duplicating Subject/From/To
     if (name === "autocrypt-gossip") return true;
     return !existingNames.has(name);
   });
 
-  if (toPrepend.length === 0 && headerText === decoder.decode(split.headerBytes)) {
+  if (toPrepend.length === 0 && headerText === decoderAscii.decode(split.headerBytes)) {
     return entityBytes;
   }
 
   const combinedHeaders =
     toPrepend.length > 0
-      ? `${toPrepend.join(CRLF)}${CRLF}${headerText}`
+      ? `${toPrepend.join(CRLF_STR)}${CRLF_STR}${headerText}`
       : headerText;
 
   return concatBytes(
@@ -2078,19 +2082,61 @@ export function injectProtectedHeadersIntoMimeEntity(
 }
 
 /**
+ * Removes all `<div ... data-pgp-gateway-banner="1" ...>...</div>` blocks using
+ * balanced `<div>`/`</div>` tag depth counting so nested `<div>` elements never truncate removal.
+ */
+function stripGatewayBannerDivsBalanced(html: string): string {
+  const openRe = /<div\b[^>]*data-pgp-gateway-banner\s*=\s*["']1["'][^>]*>/gi;
+  let result = html;
+  let guard = 0;
+  while (guard++ < 20) {
+    openRe.lastIndex = 0;
+    const match = openRe.exec(result);
+    if (!match) break;
+    const startIdx = match.index;
+    let cursor = startIdx + match[0].length;
+    let depth = 1;
+    const tagRe = /<\/?div\b[^>]*>/gi;
+    tagRe.lastIndex = cursor;
+    let endIdx = -1;
+    let tagMatch: RegExpExecArray | null;
+    while ((tagMatch = tagRe.exec(result)) !== null) {
+      if (tagMatch[0].startsWith("</")) {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = tagMatch.index + tagMatch[0].length;
+          break;
+        }
+      } else if (!tagMatch[0].endsWith("/>")) {
+        depth += 1;
+      }
+    }
+    if (endIdx === -1) {
+      // Unclosed div fallback: strip opening tag only
+      result = result.slice(0, startIdx) + result.slice(cursor);
+    } else {
+      const trailingWs = result.slice(endIdx).match(/^\s*/)?.[0].length ?? 0;
+      result = result.slice(0, startIdx) + result.slice(endIdx + trailingWs);
+    }
+  }
+  return result;
+}
+
+/**
  * Recursively strips echoed internal verification banners (`data-pgp-gateway-banner="1"`
- * in HTML parts and `[PGP Gateway]` status blocks in plain text parts) from outbound
+ * in HTML parts and `[PGP ...]` / `[S/MIME ...]` status blocks in plain text parts) from outbound
  * replies so internal TOFU/WKD diagnostic headers are never quoted back to external peers.
  */
 export function stripEchoedVerificationBanner(
   entityBytes: Uint8Array,
   depth = 0,
 ): Uint8Array {
-  if (depth > 4) return entityBytes;
+  if (depth > 5) return entityBytes;
   const split = splitRawEmailBytes(entityBytes);
   if (!split.separator) return entityBytes;
 
-  const ct = (getHeaderValue(split.headerBytes, "content-type") || "text/plain").toLowerCase();
+  const ctRaw = getHeaderValue(split.headerBytes, "content-type") || "text/plain";
+  const ct = ctRaw.toLowerCase();
   const cte = (getHeaderValue(split.headerBytes, "content-transfer-encoding") || "7bit")
     .trim()
     .toLowerCase();
@@ -2099,9 +2145,7 @@ export function stripEchoedVerificationBanner(
   if (disp.startsWith("attachment")) return entityBytes;
 
   if (ct.startsWith("multipart/")) {
-    const boundary = extractMimeBoundary(
-      getHeaderValue(split.headerBytes, "content-type") || "",
-    );
+    const boundary = extractMimeBoundary(ctRaw);
     if (!boundary) return entityBytes;
 
     const { bodyBytes } = split;
@@ -2172,53 +2216,49 @@ export function stripEchoedVerificationBanner(
     return entityBytes;
   }
 
-  let bodyUtf8: string;
+  const charsetMatch = ctRaw.match(/charset\s*=\s*"?([^";\s]+)"?/i);
+  const charset = charsetMatch?.[1] || "utf-8";
+  let textDecoder: TextDecoder;
+  try {
+    textDecoder = new TextDecoder(charset, { fatal: false });
+  } catch {
+    textDecoder = new TextDecoder("utf-8", { fatal: false });
+  }
+
+  let bodyText: string;
   let wasBase64 = false;
   let wasQp = false;
   if (cte === "base64") {
     wasBase64 = true;
     try {
-      bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
-        base64ToBytes(decoder.decode(split.bodyBytes)),
-      );
+      bodyText = textDecoder.decode(base64ToBytes(decoderAscii.decode(split.bodyBytes)));
     } catch {
       return entityBytes;
     }
   } else if (cte === "quoted-printable") {
     wasQp = true;
-    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
-      decodeQuotedPrintableBytes(split.bodyBytes),
-    );
+    bodyText = textDecoder.decode(decodeQuotedPrintableBytes(split.bodyBytes));
   } else if (cte === "7bit" || cte === "8bit" || cte === "binary") {
-    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
+    bodyText = textDecoder.decode(split.bodyBytes);
   } else {
     return entityBytes;
   }
 
-  let updated = bodyUtf8;
-  if (ct.startsWith("text/html") && updated.includes('data-pgp-gateway-banner="1"')) {
+  let updated = bodyText;
+  if (ct.startsWith("text/html") && /data-pgp-gateway-banner\s*=\s*["']1["']/i.test(updated)) {
+    updated = stripGatewayBannerDivsBalanced(updated);
+  } else if (
+    ct.startsWith("text/plain") &&
+    /(?:Decrypted by (?:PGP|S\/MIME) Gateway|Plaintext Inbound|\[(?:PGP|S\/MIME)[^\]]*\])/i.test(updated)
+  ) {
+    // Matches exact formatVerificationBanners() output (with or without `> ` reply quoting)
     updated = updated.replace(
-      /<div[^>]*data-pgp-gateway-banner="1"[^>]*>[\s\S]*?<\/div>\s*/gi,
-      "",
-    );
-  } else if (ct.startsWith("text/plain") && /\[(?:PGP|S\/MIME)[^\]]*Gateway/i.test(updated)) {
-    updated = updated.replace(
-      /^(?:>\s*)?---+
-?
-(?:>\s*)?\[(?:PGP|S\/MIME)[^
-]*
-?
-(?:(?:>\s*)?[^
-]*
-?
-){0,4}(?:>\s*)?---+
-?
-?/gim,
+      /^(?:>\s*)?\[(?:PGP|S\/MIME)[^\]]+\]\r?\n(?:>\s*)?(?:Decrypted by (?:PGP|S\/MIME) Gateway|Plaintext Inbound)[^\r\n]*\r?\n(?:(?:>\s*)?[^\r\n]*\r?\n){0,3}(?:>\s*)?-{10,}\r?\n(?:\r?\n)?/gim,
       "",
     );
   }
 
-  if (updated === bodyUtf8) return entityBytes;
+  if (updated === bodyText) return entityBytes;
 
   const newBodyBytes = wasBase64
     ? encoder.encode(wrapBase6476(bytesToBase64(encoder.encode(updated))))
@@ -2226,18 +2266,28 @@ export function stripEchoedVerificationBanner(
       ? encoder.encode(encodeQuotedPrintable(updated))
       : encoder.encode(updated);
 
-  return concatBytes(split.headerBytes, encoder.encode(split.separator), newBodyBytes);
+  // If original charset was non-UTF-8 and we re-encoded as UTF-8, update charset header
+  let outHeaderBytes = split.headerBytes;
+  if (charset.toLowerCase() !== "utf-8" && charset.toLowerCase() !== "us-ascii") {
+    const updatedHeaders = decoderAscii
+      .decode(split.headerBytes)
+      .replace(/charset\s*=\s*"?[^";\s]+"?/i, 'charset="utf-8"');
+    outHeaderBytes = encoder.encode(updatedHeaders);
+  }
+
+  return concatBytes(outHeaderBytes, encoder.encode(split.separator), newBodyBytes);
 }
 
 /**
- * Recursively extracts ASCII-armored OpenPGP public keys attached to inbound emails
- * (such as Proton Mail's default `application/pgp-keys` `.asc` attachment).
+ * Recursively extracts all ASCII-armored OpenPGP public key blocks attached to inbound emails
+ * (such as Proton Mail's default `application/pgp-keys` `.asc` attachment, including multi-key
+ * keyrings and RFC 2231 `filename*=` parameters).
  */
 export function extractAttachedPgpKeysFromMime(
   entityBytes: Uint8Array,
   depth = 0,
 ): string[] {
-  if (depth > 4) return [];
+  if (depth > 5) return [];
   const split = splitRawEmailBytes(entityBytes);
   if (!split.separator) return [];
 
@@ -2247,6 +2297,10 @@ export function extractAttachedPgpKeysFromMime(
   const cte = (getHeaderValue(split.headerBytes, "content-transfer-encoding") || "7bit")
     .trim()
     .toLowerCase();
+
+  if (ct.startsWith("message/rfc822")) {
+    return extractAttachedPgpKeysFromMime(split.bodyBytes, depth + 1);
+  }
 
   if (ct.startsWith("multipart/")) {
     const boundary = extractMimeBoundary(ctRaw);
@@ -2292,7 +2346,9 @@ export function extractAttachedPgpKeysFromMime(
         partEnd -= 1;
       }
 
-      keys.push(...extractAttachedPgpKeysFromMime(bodyBytes.subarray(partStart, partEnd), depth + 1));
+      keys.push(
+        ...extractAttachedPgpKeysFromMime(bodyBytes.subarray(partStart, partEnd), depth + 1),
+      );
       cursor = nextDelim;
     }
     return keys;
@@ -2300,17 +2356,15 @@ export function extractAttachedPgpKeysFromMime(
 
   const isPgpKeyPart =
     ct.startsWith("application/pgp-keys") ||
-    /filename\s*=\s*"?[^";
-]*\.asc"?/i.test(disp) ||
-    /name\s*=\s*"?[^";
-]*\.asc"?/i.test(ctRaw);
+    /filename\*?\s*=\s*"?[^";\r\n]*\.asc"?/i.test(disp) ||
+    /name\*?\s*=\s*"?[^";\r\n]*\.asc"?/i.test(ctRaw);
   if (!isPgpKeyPart) return [];
 
   let text: string;
   try {
     if (cte === "base64") {
       text = new TextDecoder("utf-8", { fatal: false }).decode(
-        base64ToBytes(decoder.decode(split.bodyBytes)),
+        base64ToBytes(decoderAscii.decode(split.bodyBytes)),
       );
     } else if (cte === "quoted-printable") {
       text = new TextDecoder("utf-8", { fatal: false }).decode(
@@ -2323,8 +2377,10 @@ export function extractAttachedPgpKeysFromMime(
     return [];
   }
 
-  const match = text.match(
-    /-----BEGIN PGP PUBLIC KEY BLOCK-----[\s\S]+?-----END PGP PUBLIC KEY BLOCK-----/,
+  return Array.from(
+    text.matchAll(
+      /-----BEGIN PGP PUBLIC KEY BLOCK-----[\s\S]+?-----END PGP PUBLIC KEY BLOCK-----/g,
+    ),
+    (m) => m[0].trim(),
   );
-  return match ? [match[0].trim()] : [];
 }

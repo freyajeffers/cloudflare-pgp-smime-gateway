@@ -4,6 +4,9 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-27",
   // Dual-protocol OpenPGP (RFC 3156) + S/MIME (RFC 8551) multi-domain email gateway .
+  "limits": {
+    "cpu_ms": 30000
+  },
   // Serves both pgp.example.com AND pgp.family.example from one Worker while keeping
   // iCloud Mail untouched on both apex domains.
   //
@@ -43,7 +46,7 @@
     // 90-day TTL for short KV reply tokens
     "REPLY_TOKEN_TTL_SECONDS": "7776000",
     "PROTECT_SUBJECT": "false",
-    "MAX_RAW_BYTES": "18000000",
+    "MAX_RAW_BYTES": "12000000",
     "MAX_OUTBOUND_WIRE_BYTES": "26214400",
     "MAX_INBOUND_RELAY_BYTES": "19922944",
     "OUTBOUND_REQUIRE_ENCRYPTION": "false",
