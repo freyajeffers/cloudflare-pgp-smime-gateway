@@ -292,3 +292,14 @@ curl -X DELETE -H "Authorization: Bearer ${OUTBOUND_API_TOKEN}" "https://pgp.exa
   - **Outbound `Autocrypt` Level 1** header emission (`EMIT_AUTOCRYPT_HEADER="true"`).
   - **Dual-Mode `/health`**: minimal `{ status: "ok" | "degraded" }` publicly, or full secret/KV/expiry/DLQ diagnostics with `Authorization: Bearer <OUTBOUND_API_TOKEN>`.
   - **Hardened Resend SMTPS**: per-phase timeouts (8s connect / 10s cmd / 20s DATA), `Resend-Idempotency-Key`, 1 bounded transient `4xx` retry, pre-flight wire size guardrails (19 MiB iCloud / 25 MiB outbound), and loop-safe metadata-only owner DSNs on permanent failure.
+
+
+## What's New in - **Async Bounce & Delivery Webhook (`POST /webhooks/resend`)**: Verifies Resend's Svix HMAC-SHA256 signatures via Web Crypto (`RESEND_WEBHOOK_SECRET`), deduplicates event IDs for 48 hours in KV (`wh:<svix-id>`), archives dead-letter metadata (`__ops:dlq:*`), and notifies the owner via loop-safe `sendOwnerFailureDsn()` on `email.bounced`, `email.failed`, or `email.suppressed`.
+- **Weekly Key & S/MIME Expiry Cron (`"0 14 * * 1"`)**: Automatically inspects the primary OpenPGP key and S/MIME X.509 certificate every Monday at 14:00 UTC, sending deduplicated warning (`<= 30d`), critical (`<= 7d`), or expired alerts (`__ops:alert:*`).
+- **Zero-Downtime Key Rotation (`*_PREV`)**: Set `PGP_PRIVATE_KEY_PREV` (+ `PGP_PRIVATE_KEY_PREV_PASSPHRASE`) and/or `SMIME_PRIVATE_KEY_PEM_PREV` (+ `SMIME_CERT_PEM_PREV`) during rotation so in-flight messages encrypted to your old key still decrypt seamlessly.
+- **Autocrypt-Gossip on Group Threads**: When `EMIT_AUTOCRYPT_GOSSIP=true` and an outbound encrypted OpenPGP email has multiple recipients, each recipient's inner encrypted `protectedHeaders` includes `Autocrypt-Gossip:` headers for the other peers.
+- **One-Click Contact Card (`GET /contact.vcf`)**: Serves an RFC 6350 vCard 4.0 referencing `/key.asc` (and `/smime.cer` when configured), linked from the `/` key-card landing page.
+- **Multi-Domain Support (`RELAY_DOMAINS_JSON`)**: Run both `pgp.example.com` and `pgp.family.example` from a single Worker deployment with domain-scoped WKD serving, `send@` / `r+<token>@` triggers, and lossless `+tag` subaddress preservation (`me+bank@pgp.example.com` -> `owner+bank@example.com`).
+- **Per-Correspondent Policies & Household Onboarding**:
+  - Override protocol or strict encryption per email or domain via `PUT /admin/kv/policy/<email-or-@domain>`.
+  - Onboard additional household users (e.g., `member@pgp.family.example`) with `PUT /admin/kv/route/member@pgp.family.example`, `PUT /admin/kv/sender/member@family.example`, and per-user Wrangler secrets (`MEMBER_PGP_PRIVATE_KEY`, `MEMBER_PGP_PASSPHRASE`).

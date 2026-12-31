@@ -1453,3 +1453,143 @@ describe("security, MIME, key-card, health, and SMTPS hardening", () => {
     expect(new TextDecoder("latin1").decode(secondPass)).toBe(txt);
   });
 });
+
+
+describe("features: multi-domain, policy overrides, Svix webhook, Autocrypt-Gossip, and /contact.vcf", () => {
+  it("resolves multi-domain RELAY_DOMAINS_JSON configs for both pgp.example.com and pgp.family.example", () => {
+    const env = {
+      RELAY_DOMAIN: "pgp.example.com",
+      RELAY_DOMAINS_JSON: JSON.stringify({
+        "pgp.example.com": {
+          relayDomain: "pgp.example.com",
+          defaultFrom: "me@pgp.example.com",
+          ownerDisplayName: "Gateway Owner",
+        },
+        "pgp.family.example": {
+          relayDomain: "pgp.family.example",
+          defaultFrom: "member@pgp.family.example",
+          ownerDisplayName: "Jeffers Group",
+        },
+      }),
+    } as unknown as Env;
+
+    const ownerCfg = getRelayDomainConfig(env, "pgp.example.com");
+    const groupCfg = getRelayDomainConfig(env, "pgp.family.example");
+    expect(ownerCfg?.defaultFrom).toBe("me@pgp.example.com");
+    expect(groupCfg?.defaultFrom).toBe("member@pgp.family.example");
+    expect(getRelayDomainConfig(env, "unknown.example")).toBeUndefined();
+  });
+
+  it("parses outbound send@ and r+<token>@ triggers across multiple configured relay domains", () => {
+    const env = {
+      RELAY_DOMAIN: "pgp.example.com",
+      RELAY_DOMAINS_JSON: JSON.stringify({
+        "pgp.example.com": { relayDomain: "pgp.example.com" },
+        "pgp.family.example": { relayDomain: "pgp.family.example" },
+      }),
+    } as unknown as Env;
+
+    const t1 = parseOutboundEmailTrigger("send@pgp.family.example", env);
+    expect(t1?.kind).toBe("compose");
+    expect(t1?.relayDomain).toBe("pgp.family.example");
+
+    const t2 = parseOutboundEmailTrigger("r+abc12345@pgp.family.example", env);
+    expect(t2?.kind).toBe("token");
+    expect(t2?.token).toBe("abc12345");
+    expect(t2?.relayDomain).toBe("pgp.family.example");
+  });
+
+  it("resolves per-correspondent policy with exact-email taking precedence over @domain wildcard", async () => {
+    const store = new Map<string, string>([
+      ["policy:@bank.example", JSON.stringify({ prefer: "smime", requireEncrypted: true })],
+      ["policy:alice@bank.example", JSON.stringify({ prefer: "pgp", requireEncrypted: false })],
+    ]);
+    const fakeKv = {
+      get: async (k: string) => store.get(k) ?? null,
+    } as unknown as KVNamespace;
+    const env = { PGP_KV: fakeKv } as unknown as Env;
+
+    const exact = await resolveCorrespondentPolicy(env, "Alice@Bank.Example");
+    expect(exact?.prefer).toBe("pgp");
+    expect(exact?.requireEncrypted).toBe(false);
+
+    const wildcard = await resolveCorrespondentPolicy(env, "support@bank.example");
+    expect(wildcard?.prefer).toBe("smime");
+    expect(wildcard?.requireEncrypted).toBe(true);
+
+    const none = await resolveCorrespondentPolicy(env, "nobody@other.example");
+    expect(none).toBeUndefined();
+  });
+
+  it("verifies valid Svix HMAC-SHA256 signatures and rejects tampered or stale webhooks", async () => {
+    const rawSecretBytes = new TextEncoder().encode("0123456789abcdef0123456789abcdef");
+    const secretB64 = Buffer.from(rawSecretBytes).toString("base64");
+    const whsec = `whsec_${secretB64}`;
+    const svixId = "msg_test_12345";
+    const svixTs = String(Math.floor(Date.now() / 1000));
+    const body = JSON.stringify({ type: "email.bounced", data: { to: ["bob@example.com"] } });
+
+    const key = await crypto.subtle.importKey(
+      "raw",
+      rawSecretBytes,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const sigBuf = await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(`${svixId}.${svixTs}.${body}`),
+    );
+    const sigHeader = `v1,${Buffer.from(sigBuf).toString("base64")}`;
+
+    expect(
+      await verifySvixSignature(body, { id: svixId, timestamp: svixTs, signature: sigHeader }, whsec),
+    ).toBe(true);
+    expect(
+      await verifySvixSignature(body + "tampered", { id: svixId, timestamp: svixTs, signature: sigHeader }, whsec),
+    ).toBe(false);
+    expect(
+      await verifySvixSignature(body, { id: svixId, timestamp: "1600000000", signature: sigHeader }, whsec),
+    ).toBe(false);
+  });
+
+  it("formats RFC-compliant Autocrypt-Gossip headers from peer public keys", async () => {
+    const { publicKey } = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "Bob", email: "bob@example.com" }],
+    });
+    const header = await buildAutocryptGossipHeader("bob@example.com", publicKey);
+    expect(header).toMatch(/^addr=bob@example\.com; keydata=/);
+    expect(header.includes("\r\n ")).toBe(true);
+  });
+
+  it("serves RFC 6350 vCard 4.0 at GET /contact.vcf", async () => {
+    const { publicKey } = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "Gateway Owner", email: "me@pgp.example.com" }],
+    });
+    const env = {
+      RELAY_DOMAIN: "pgp.example.com",
+      OWNER_DISPLAY_NAME: "Gateway Owner",
+      PGP_PUBLIC_KEY: publicKey,
+    } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request("https://pgp.example.com/contact.vcf"),
+      env,
+      {} as ExecutionContext,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/vcard");
+    const vcf = await res.text();
+    expect(vcf).toContain("BEGIN:VCARD");
+    expect(vcf).toContain("VERSION:4.0");
+    expect(vcf).toContain("FN:Gateway Owner");
+    expect(vcf).toContain("EMAIL;TYPE=INTERNET:me@pgp.example.com");
+    expect(vcf).toContain("KEY;MEDIATYPE=application/pgp-keys:https://pgp.example.com/key.asc");
+    expect(vcf).toContain("END:VCARD");
+  });
+});
