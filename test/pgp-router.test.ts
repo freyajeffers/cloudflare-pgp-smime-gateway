@@ -850,6 +850,7 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
     const expectedToken = await computeShortReplyToken(
       "alice@external.example",
       "pgp.example.com",
+      "me@pgp.example.com",
     );
     const expectedShortAddr = `r+${expectedToken}@pgp.example.com`;
     const in1Split = splitRawEmailBytes(sent[0].rawMimeBytes);
@@ -1103,7 +1104,11 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
     expect(kvStore.has("smime-cert:alice@external.example")).toBe(true);
 
     // 2. Owner hits Reply in Apple Mail -> automatically replies in S/MIME to Alice!
-    const shortToken = await computeShortReplyToken("alice@external.example", "pgp.example.com");
+    const shortToken = await computeShortReplyToken(
+      "alice@external.example",
+      "pgp.example.com",
+      "me@pgp.example.com",
+    );
     const shortAddr = `r+${shortToken}@pgp.example.com`;
     const replyRaw = encoder.encode(
       [
@@ -1743,5 +1748,63 @@ describe("features: multi-domain, policies, Svix webhook, Autocrypt-Gossip, /con
       {} as ExecutionContext,
     );
     expect(res.status).toBe(413);
+  });
+
+  it("allows household-prefixed secret names (MEMBER_PGP_PRIVATE_KEY) in PUT /admin/kv/route/*", async () => {
+    const kvStore = new Map<string, string>();
+    const fakeKv = {
+      get: vi.fn(async (k: string) => kvStore.get(k) ?? null),
+      put: vi.fn(async (k: string, v: string) => {
+        kvStore.set(k, v);
+      }),
+      delete: vi.fn(async (k: string) => {
+        kvStore.delete(k);
+      }),
+      list: vi.fn(async () => ({ keys: [], list_complete: true })),
+    } as unknown as KVNamespace;
+    const testEnv = {
+      RELAY_DOMAIN: "pgp.example.com",
+      RELAY_FROM: "me@pgp.example.com",
+      OUTBOUND_API_TOKEN: "test-admin-token-1234",
+      PGP_ROUTING_KV: fakeKv,
+    } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request("https://pgp.example.com/admin/kv/route/member@pgp.family.example", {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer test-admin-token-1234",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          destination: "member@family.example",
+          privateKeySecret: "MEMBER_PGP_PRIVATE_KEY",
+          smimePrivateKeySecret: "MEMBER_SMIME_PRIVATE_KEY_PEM",
+        }),
+      }),
+      testEnv,
+      {} as ExecutionContext,
+    );
+    expect(res.status).toBe(200);
+    expect(kvStore.has("route:member@pgp.family.example")).toBe(true);
+  });
+
+  it("strips multi-level quoted WARNING / UNSIGNED EMAIL plaintext banners", () => {
+    const raw = encoder.encode(
+      [
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "My reply text.",
+        "",
+        "> > [WARNING: UNSIGNED EMAIL]",
+        "> > WARNING: Message was not signed.",
+        "> > ----------------------------------------",
+        "> > Original body line.",
+      ].join("\r\n"),
+    );
+    const cleaned = new TextDecoder().decode(stripEchoedVerificationBanner(raw));
+    expect(cleaned).not.toContain("[WARNING: UNSIGNED EMAIL]");
+    expect(cleaned).toContain("My reply text.");
+    expect(cleaned).toContain("> > Original body line.");
   });
 });

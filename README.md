@@ -4,6 +4,12 @@ A zero-client-plugin, bidirectional encrypted email gateway running on **Cloudfl
 
 It supports **both OpenPGP (RFC 3156)** via `openpgp` v6 and **S/MIME (RFC 8551 / RFC 5652)** via `pkijs` v4 + `asn1js` v4 using native WebCrypto (`crypto.subtle`), with binary-safe `Uint8Array` MIME handling for 8bit attachments, a 9-tier key/certificate discovery waterfall, inline Apple Mail verification banners, streamlined `r+<token>@` & `send@` addressing, and RFC 5322 single-thread preservation across Resend/SES `Message-ID` rewriting.
 
+## What's New in (Post-Audit Precision Hardening)
+
+- **TypeScript & Test Suite Fixes**: Added `"passthrough"` to `InboundProcessResult["mode"]` for CMS `CompressedData`/unknown content types, fixed household secret naming allowlist (`MEMBER_PGP_*` / `MEMBER_SMIME_*`) while keeping core secrets blocked, updated `computeShortReplyToken` test signatures, and added regression tests.
+- **Crypto, PKI & WKD Fixes**: Multi-signature OpenPGP verification in `verifyInboundSignature()`, raw ASN.1 EKU fallback + bounded `Map` identity cache + multi-`signerInfo` CMS verification + cert-expiry-capped KV TTL + email-less DANE `SMIMEA` rejection in `src/smime.ts`; HTTPS-only redirects, `validateOpenPgpKeyBytes` on inbound Autocrypt headers, transient-error negative-cache suppression, unverified `ubuntu_hkp` cache isolation, and WKD hash domain re-verification in `src/wkd.ts`.
+- **MIME, SMTP & Route Isolation**: Charset-aware decoding + `charset="utf-8"` header rewriting, `quoted-printable` round-trip in `To:` stripping, balanced HTML banner stripping, multi-level `WARNING:`/`UNSIGNED EMAIL` plaintext banner stripping, RFC 2231 non-ASCII attachment filenames & `.asc` decoding, `multipart/mixed` banner recursion, leading-HTML directive anchoring, post-dot-stuffing SMTP size check, idempotency-gated `DATA commit` retries, non-blocking `socket.close()`, per-route `_PREV` key isolation, RFC 5322 comment/quote-safe DMARC checks, and `scripts/*.sh` safety guards.
+
 ## What's New in (Production Hardening Release)
 
 - **Critical Runtime & Syntax Fixes**: Eliminated all unescaped newline literals in `src/mime.ts` and `src/wkd.ts`, replaced `decoder.decode` with `decoderAscii.decode` across MIME helpers, fixed `outboundPolicy` -> `corrPolicy` in `src/index.ts`, fixed `pkcs8: ArrayBuffer` typing in `src/smime.ts`, and restored all missing test imports + `Buffer`-free WebCrypto helpers in `test/pgp-router.test.ts`.
@@ -231,7 +237,7 @@ Body starts here. All directive lines above are stripped from both plain text an
 4. `dane` — RFC 7929 `OPENPGPKEY` (`TYPE61`) via Cloudflare DoH (`AD=true` enforced by `DANE_REQUIRE_DNSSEC`)
 5. `keys_openpgp_org` — Verifying Keyserver (`https://keys.openpgp.org/vks/v1/by-email/<email>`)
 6. `mailvelope` — Mailvelope Key Server JSON API
-7. `proton_hkp` — Proton Mail Public Key API (`https://api.protonmail.ch/pks/lookup`)
+7. `proton_hkp` — Proton Mail Public Key API (`https://mail-api.proton.me/pks/lookup`)
 8. `ubuntu_hkp` — Ubuntu Keyserver HKP (strict exact-UID email match enforced)
 9. `autocrypt_cache` — Keys auto-harvested from inbound `Autocrypt:` headers (`autocrypt:<email>`)
 
