@@ -1,9 +1,9 @@
 {
   "name": "cloudflare-pgp-smime-gateway",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Bidirectional Cloudflare Workers PGP pass-through email routing Worker with OpenPGP.js sign/verify, WKD key discovery, and binary-safe Uint8Array 8bit MIME handling.",
+  "description": "Bidirectional Cloudflare Workers OpenPGP (RFC 3156) + S/MIME (RFC 8551) email gateway with WKD/DANE/SMIMEA/HKP/Autocrypt discovery, Resend SMTPS, inline verification banners, and single-thread reply rewriting.",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
@@ -12,7 +12,9 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "openpgp": "^6.1.0"
+    "asn1js": "^4.1.0",
+    "openpgp": "^6.1.0",
+    "pkijs": "^4.0.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.8.19",
