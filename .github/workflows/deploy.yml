@@ -12,6 +12,11 @@ on:
         required: false
         default: true
         type: boolean
+      sync_kv:
+        description: "Sync KV_ROUTES_JSON / KV_BOOTSTRAP_JSON into Cloudflare KV"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -93,6 +98,7 @@ jobs:
           OUTBOUND_PROTOCOL: ${{ vars.OUTBOUND_PROTOCOL }}
           OUTBOUND_SIGNED_FALLBACK_PROTOCOL: ${{ vars.OUTBOUND_SIGNED_FALLBACK_PROTOCOL }}
           SMIME_REENCRYPT_CIPHER: ${{ vars.SMIME_REENCRYPT_CIPHER }}
+          SMIME_RSA_PADDING: ${{ vars.SMIME_RSA_PADDING }}
           INJECT_VERIFICATION_BANNER: ${{ vars.INJECT_VERIFICATION_BANNER }}
           REWRITE_REPLY_ADDRESS: ${{ vars.REWRITE_REPLY_ADDRESS }}
           REPLY_ADDRESS_STYLE: ${{ vars.REPLY_ADDRESS_STYLE }}
@@ -104,9 +110,11 @@ jobs:
           ALLOWED_OUTBOUND_SENDERS: ${{ vars.ALLOWED_OUTBOUND_SENDERS }}
           RESEND_SMTP_HOST: ${{ vars.RESEND_SMTP_HOST }}
           RESEND_SMTP_PORT: ${{ vars.RESEND_SMTP_PORT }}
+          SEND_OWNER_DSN_ON_FAILURE: ${{ vars.SEND_OWNER_DSN_ON_FAILURE }}
+          EXTRA_VARS_JSON: ${{ vars.EXTRA_VARS_JSON }}
         run: |
           python3 - << 'PYEOF'
-          import json, os
+          import json, os, re
 
           def toml_str(value: str) -> str:
               return json.dumps(value)
@@ -169,6 +177,7 @@ jobs:
               "OUTBOUND_PROTOCOL",
               "OUTBOUND_SIGNED_FALLBACK_PROTOCOL",
               "SMIME_REENCRYPT_CIPHER",
+              "SMIME_RSA_PADDING",
               "INJECT_VERIFICATION_BANNER",
               "REWRITE_REPLY_ADDRESS",
               "REPLY_ADDRESS_STYLE",
@@ -180,15 +189,30 @@ jobs:
               "ALLOWED_OUTBOUND_SENDERS",
               "RESEND_SMTP_HOST",
               "RESEND_SMTP_PORT",
+              "SEND_OWNER_DSN_ON_FAILURE",
           ]
+          rendered = {}
           for key in var_keys:
               val = os.environ.get(key, "").strip() or defaults.get(key, "")
               if val:
-                  lines.append(f"{key} = {toml_str(val)}")
+                  rendered[key] = val
+
+          extra_vars_raw = os.environ.get("EXTRA_VARS_JSON", "").strip()
+          if extra_vars_raw:
+              extra_vars = json.loads(extra_vars_raw)
+              if not isinstance(extra_vars, dict):
+                  raise SystemExit("vars.EXTRA_VARS_JSON must be a JSON object")
+              for key, val in extra_vars.items():
+                  if not isinstance(key, str) or not re.fullmatch(r"[A-Z0-9_]{1,64}", key):
+                      raise SystemExit(f"Invalid key in vars.EXTRA_VARS_JSON: {key!r}")
+                  rendered[key] = val if isinstance(val, str) else json.dumps(val)
+
+          for key, val in rendered.items():
+              lines.append(f"{key} = {toml_str(val)}")
 
           with open("wrangler.deploy.toml", "w", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
-          print(f"Generated wrangler.deploy.toml for worker '{worker_name}' with {len(custom_domains)} custom domain(s).")
+          print(f"Generated wrangler.deploy.toml for worker '{worker_name}' with {len(custom_domains)} custom domain(s) and {len(rendered)} var(s).")
           PYEOF
 
       - name: Deploy Worker to Cloudflare
@@ -206,12 +230,14 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PGP_PUBLIC_KEY: ${{ secrets.PGP_PUBLIC_KEY }}
           PGP_PRIVATE_KEY: ${{ secrets.PGP_PRIVATE_KEY }}
-          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_PRIVATE_KEY_PASSPHRASE: ${{ secrets.PGP_PRIVATE_KEY_PASSPHRASE }}
           PGP_PRIVATE_KEY_PREV: ${{ secrets.PGP_PRIVATE_KEY_PREV }}
+          PGP_PRIVATE_KEY_PREV_PASSPHRASE: ${{ secrets.PGP_PRIVATE_KEY_PREV_PASSPHRASE }}
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
           PGP_PASSPHRASE_PREV: ${{ secrets.PGP_PASSPHRASE_PREV }}
           SMIME_CERT_PEM: ${{ secrets.SMIME_CERT_PEM }}
           SMIME_PRIVATE_KEY_PEM: ${{ secrets.SMIME_PRIVATE_KEY_PEM }}
-          SMIME_CHAIN_PEM: ${{ secrets.SMIME_CHAIN_PEM }}
+          SMIME_TRUSTED_CA_PEM: ${{ secrets.SMIME_TRUSTED_CA_PEM }}
           SMIME_CERT_PEM_PREV: ${{ secrets.SMIME_CERT_PEM_PREV }}
           SMIME_PRIVATE_KEY_PEM_PREV: ${{ secrets.SMIME_PRIVATE_KEY_PEM_PREV }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
@@ -220,17 +246,17 @@ jobs:
           EXTRA_SECRETS_JSON: ${{ secrets.EXTRA_SECRETS_JSON }}
         run: |
           python3 - << 'PYEOF'
-          import json, os, subprocess, tempfile
+          import json, os, re, subprocess, tempfile
 
           keys = [
               "PGP_PUBLIC_KEY",
               "PGP_PRIVATE_KEY",
-              "PGP_PASSPHRASE",
+              "PGP_PRIVATE_KEY_PASSPHRASE",
               "PGP_PRIVATE_KEY_PREV",
-              "PGP_PASSPHRASE_PREV",
+              "PGP_PRIVATE_KEY_PREV_PASSPHRASE",
               "SMIME_CERT_PEM",
               "SMIME_PRIVATE_KEY_PEM",
-              "SMIME_CHAIN_PEM",
+              "SMIME_TRUSTED_CA_PEM",
               "SMIME_CERT_PEM_PREV",
               "SMIME_PRIVATE_KEY_PEM_PREV",
               "RESEND_API_KEY",
@@ -239,13 +265,21 @@ jobs:
           ]
           payload = {k: os.environ[k] for k in keys if os.environ.get(k, "").strip()}
 
+          # Backward-compatible aliases if legacy passphrase secret names are used
+          if "PGP_PRIVATE_KEY_PASSPHRASE" not in payload and os.environ.get("PGP_PASSPHRASE", "").strip():
+              payload["PGP_PRIVATE_KEY_PASSPHRASE"] = os.environ["PGP_PASSPHRASE"]
+          if "PGP_PRIVATE_KEY_PREV_PASSPHRASE" not in payload and os.environ.get("PGP_PASSPHRASE_PREV", "").strip():
+              payload["PGP_PRIVATE_KEY_PREV_PASSPHRASE"] = os.environ["PGP_PASSPHRASE_PREV"]
+
           extra = os.environ.get("EXTRA_SECRETS_JSON", "").strip()
           if extra:
               parsed = json.loads(extra)
               if not isinstance(parsed, dict):
                   raise SystemExit("secrets.EXTRA_SECRETS_JSON must be a JSON object of secret key/value pairs")
               for k, v in parsed.items():
-                  if isinstance(k, str) and isinstance(v, str) and v.strip():
+                  if not isinstance(k, str) or not re.fullmatch(r"[A-Z0-9_]{2,64}", k):
+                      raise SystemExit(f"Invalid secret name in secrets.EXTRA_SECRETS_JSON: {k!r}")
+                  if isinstance(v, str) and v.strip():
                       payload[k] = v
 
           if not payload:
@@ -260,6 +294,64 @@ jobs:
               print(f"Syncing {len(payload)} Worker secret(s) via wrangler secret bulk...")
               subprocess.run(
                   ["npx", "wrangler", "secret", "bulk", temp_path, "--config", "wrangler.deploy.toml"],
+                  check=True,
+              )
+          finally:
+              os.remove(temp_path)
+          PYEOF
+
+      - name: Sync KV routes, senders, and policies from GitHub
+        if: steps.check_config.outputs.ready == 'true' && (github.event_name == 'push' || inputs.sync_kv != false)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KV_NAMESPACE_ID: ${{ vars.KV_NAMESPACE_ID }}
+          KV_ROUTES_JSON: ${{ vars.KV_ROUTES_JSON }}
+          KV_BOOTSTRAP_JSON: ${{ secrets.KV_BOOTSTRAP_JSON }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, subprocess, tempfile
+
+          ALLOWED_PREFIXES = ("route:", "sender:", "policy:", "wkd:", "smime:")
+          merged = {}
+
+          for env_name in ("KV_ROUTES_JSON", "KV_BOOTSTRAP_JSON"):
+              raw = os.environ.get(env_name, "").strip()
+              if not raw:
+                  continue
+              parsed = json.loads(raw)
+              if not isinstance(parsed, dict):
+                  raise SystemExit(f"{env_name} must be a JSON object mapping KV keys to string or JSON values")
+              for k, v in parsed.items():
+                  if not isinstance(k, str) or not k.startswith(ALLOWED_PREFIXES):
+                      raise SystemExit(
+                          f"Disallowed KV key {k!r} in {env_name}; keys must start with one of {ALLOWED_PREFIXES}"
+                      )
+                  merged[k] = v if isinstance(v, str) else json.dumps(v)
+
+          if not merged:
+              print("No KV_ROUTES_JSON or KV_BOOTSTRAP_JSON configured; skipping KV bootstrap sync.")
+              raise SystemExit(0)
+
+          bulk_items = [{"key": k, "value": v} for k, v in merged.items()]
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+              json.dump(bulk_items, tf)
+              temp_path = tf.name
+
+          try:
+              print(f"Syncing {len(bulk_items)} KV entry/entries into namespace {os.environ['KV_NAMESPACE_ID']}...")
+              subprocess.run(
+                  [
+                      "npx",
+                      "wrangler",
+                      "kv",
+                      "bulk",
+                      "put",
+                      temp_path,
+                      "--namespace-id",
+                      os.environ["KV_NAMESPACE_ID"].strip(),
+                      "--remote",
+                  ],
                   check=True,
               )
           finally:
