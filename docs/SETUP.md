@@ -137,3 +137,14 @@ Example `secrets.KV_BOOTSTRAP_JSON`:
   "sender:alice@second.example": "route:alice@pgp.second.example"
 }
 ```
+
+## Helper Scripts (`scripts/`)
+
+All key-lifecycle, secret-upload, DANE-publishing, and rotation scripts are generalized and accept CLI flags with zero hard-coded personal values:
+
+| Script | Purpose | Example |
+| :--- | :--- | :--- |
+| `scripts/keygen.sh` | Generates an on-device Ed25519/Cv25519 OpenPGP keypair (covering 1+ relay addresses) and RSA-3072 PKCS#8 S/MIME keys + CSRs. Pass `--tpm` on Linux (`/dev/tpmrm0`) to move the OpenPGP Master `[C]` key into your TPM 2.0 (`keytotpm`), export only `[S]`+`[E]` subkeys for the Worker, and seed S/MIME keygen from TPM TRNG. | `./scripts/keygen.sh --name "Alex Doe" --email me@pgp.example.com --email alex@pgp.second.example --tpm` |
+| `scripts/upload-github-secrets.sh` | Verifies S/MIME cert/key pairs, prompts silently for `CLOUDFLARE_API_TOKEN` and `PGP_PRIVATE_KEY_PASSPHRASE`, and uploads core + optional secondary-domain (`EXTRA_SECRETS_JSON`, `KV_BOOTSTRAP_JSON`) secrets to GitHub Actions. | `./scripts/upload-github-secrets.sh --repo owner/repo --primary-email me@pgp.example.com --secondary-email alex@pgp.second.example --secondary-dest alex@second.example` |
+| `scripts/publish-dane.sh` | Checks DNSSEC on the target Cloudflare zone, idempotently creates/updates RFC 7929 `OPENPGPKEY` and RFC 8162 `SMIMEA` (`3 0 0`) DNS records via the Cloudflare API, and verifies them via DoH. | `./scripts/publish-dane.sh --zone-id <zone_id> --email me@pgp.example.com --pgp-pub ~/pgp-gateway-keys/pgp-public.asc --smime-cert ~/pgp-gateway-keys/smime-me-pgp.example.com-cert.pem` |
+| `scripts/rotate-keys.sh` | Zero-downtime key rotation: archives current keys, moves active keys to `*_PREV` GitHub Secrets (including optional secondary-route `*_PREV` fields), and uploads renewed keys from `<dir>/renewed/`. | `./scripts/rotate-keys.sh --repo owner/repo --primary-email me@pgp.example.com` |
