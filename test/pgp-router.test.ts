@@ -11,6 +11,10 @@ import worker, {
 } from "../src/index.js";
 import {
   buildMultipartEncryptedEmailBytes,
+  decodeQuotedPrintableBytes,
+  decodeRfc2047,
+  encodeQuotedPrintable,
+  encodeRfc2047Header,
   buildMultipartSignedEntityBytes,
   bytesToReadableStream,
   concatBytes,
@@ -1332,5 +1336,120 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
     );
     expect(delRes.status).toBe(200);
     expect(kvStore.has("key:alice@external.example")).toBe(false);
+  });
+});
+
+describe("security, MIME, key-card, health, and SMTPS hardening", () => {
+  it("decodes and re-encodes RFC 2047 UTF-8 display names and subjects", () => {
+    const encoded = "=?UTF-8?B?UmU6IENhZsOpIPCfkqEgTWVldGluZw==?=";
+    expect(decodeRfc2047(encoded)).toBe("Re: Café 💌 Meeting");
+    const qEncoded = "=?UTF-8?Q?Hello_Caf=C3=A9?=";
+    expect(decodeRfc2047(qEncoded)).toBe("Hello Café");
+    const reEncoded = encodeRfc2047Header("Café 💌 Meeting");
+    expect(reEncoded).toContain("=?UTF-8?B?");
+    expect(decodeRfc2047(reEncoded)).toBe("Café 💌 Meeting");
+    expect(encodeRfc2047Header("Plain ASCII Subject")).toBe("Plain ASCII Subject");
+  });
+
+  it("decodes quoted-printable soft breaks and injects verification banner without skipping QP", () => {
+    const qpBody = encodeQuotedPrintable("Hello=World with soft breaks and Café.");
+    const rawPart = new TextEncoder().encode(
+      [
+        'Content-Type: text/plain; charset="utf-8"',
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        qpBody,
+      ].join("\r\n"),
+    );
+    const out = injectVerificationBannerBytes(rawPart, {
+      decrypted: true,
+      verification: {
+        status: "valid",
+        signerEmail: "alice@example.com",
+        fingerprint: "ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+        wkdMethod: "advanced",
+        tofuDrift: {
+          previousFingerprint: "0000111122223333444455556666777788889999",
+          previousSeenAt: "2026-12-01T00:00:00.000Z",
+        },
+      },
+    });
+    const decoded = new TextDecoder("utf-8").decode(
+      decodeQuotedPrintableBytes(out.subarray(out.indexOf(0x0a) + 1)),
+    );
+    expect(decoded).toContain("KEY CHANGED (TOFU DRIFT)");
+    expect(decoded).toContain("Hello=World with soft breaks");
+  });
+
+  it("strips To:/Protocol: directives split across quoted-printable soft breaks", () => {
+    const qpPart = new TextEncoder().encode(
+      [
+        'Content-Type: text/plain; charset="utf-8"',
+        "Content-Transfer-Encoding: quoted-printable",
+        "",
+        "To=3A alice@example.com\r\nProtoc=\r\nol: smime\r\n\r\nSecret message body.",
+      ].join("\r\n"),
+    );
+    const res = extractAndStripComposeDirectives(qpPart);
+    expect(res).not.toBeNull();
+    expect(res!.to).toEqual(["alice@example.com"]);
+    expect(res!.protocol).toBe("smime");
+    const decodedOut = new TextDecoder("utf-8").decode(
+      decodeQuotedPrintableBytes(res!.cleanedEntityBytes),
+    );
+    expect(decodedOut).toContain("Secret message body.");
+    expect(decodedOut).not.toContain("alice@example.com");
+  });
+
+  it("preserves text/calendar parts byte-for-byte untouched during banner injection", () => {
+    const boundary = "cal_mix_123";
+    const icsPayload = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n";
+    const entity = new TextEncoder().encode(
+      [
+        `Content-Type: multipart/mixed; boundary="${boundary}"`,
+        "",
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Please join the meeting.",
+        `--${boundary}`,
+        'Content-Type: text/calendar; method=REQUEST; charset="utf-8"',
+        "",
+        icsPayload.trimEnd(),
+        `--${boundary}--`,
+        "",
+      ].join("\r\n"),
+    );
+    const out = new TextDecoder("utf-8").decode(
+      injectVerificationBannerBytes(entity, {
+        decrypted: true,
+        verification: { status: "valid", signerEmail: "alice@example.com" },
+      }),
+    );
+    expect(out).toContain("[PGP SIGNATURE VERIFIED]");
+    expect(out).toContain(icsPayload.trimEnd());
+  });
+
+  it("blocks spoofed Authentication-Results headers when Cloudflare reports dmarc=fail", () => {
+    const spoofed = new Headers({
+      "authentication-results":
+        "mx.cloudflare.net; dmarc=fail spf=fail, fake-attacker.example; dmarc=pass",
+    });
+    expect(hasPassingOutboundAuth(spoofed)).toBe(false);
+
+    const legit = new Headers({
+      "authentication-results":
+        "mx.cloudflare.net; dmarc=pass spf=pass dkim=pass",
+    });
+    expect(hasPassingOutboundAuth(legit)).toBe(true);
+  });
+
+  it("injects Resend-Idempotency-Key without duplicating existing header", () => {
+    const raw = new TextEncoder().encode("From: a@b.com\r\nTo: c@d.com\r\n\r\nHi\r\n");
+    const withKey = injectIdempotencyHeader(raw, "idem-12345");
+    const txt = new TextDecoder("latin1").decode(withKey);
+    expect(txt).toContain("Resend-Idempotency-Key: idem-12345\r\n");
+    const secondPass = injectIdempotencyHeader(withKey, "idem-99999");
+    expect(new TextDecoder("latin1").decode(secondPass)).toBe(txt);
   });
 });

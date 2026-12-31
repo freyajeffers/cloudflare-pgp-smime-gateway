@@ -273,3 +273,22 @@ curl -X DELETE -H "Authorization: Bearer ${OUTBOUND_API_TOKEN}" "https://pgp.exa
 | `REQUIRE_OUTBOUND_AUTH` | `true` | Require `dmarc=pass` (or `spf=pass` + `dkim=pass`) on outbound triggers |
 | `ALLOWED_OUTBOUND_SENDERS` | `me@example.com,...` | Comma-separated authorized sender addresses |
 | `RESEND_SMTP_HOST` / `PORT` | `smtp.resend.com` / `465` | Resend SMTPS implicit TLS endpoint |
+
+## What's New in (Security, MIME, Discovery, Key-Card & Hardened SMTPS)
+
+- **Critical Security Hardening**:
+  - Rejects email-less S/MIME certificates (`certEmails.length > 0`) and guards against silent TOFU cache poisoning (`smime-cert:<email>` will not be overwritten on thumbprint mismatch without CA verification).
+  - **TOFU Fingerprint-Drift Warnings**: tracks verified sender fingerprints in `tofu:<email>` and switches the inline banner to an amber `WARNING: KEY CHANGED (TOFU DRIFT)` alert when a key silently rotates.
+  - **Key/Cert Validity Checks**: rejects revoked, expired, or non-encrypting OpenPGP keys and expired X.509 certificates during outbound discovery so fallback tiers can succeed.
+  - **Strict Outbound Trigger Auth & Replay Dedupe**: parses authoritative Cloudflare `Authentication-Results` entries (stopping spoofed header bypasses) and enforces 24h `Message-ID` replay deduplication (`outbound-seen:<sha256>`).
+  - **Fail-Closed `reencrypt_smime`**: refuses silent plaintext fallback if `SMIME_CERT_PEM` is missing/expired, preserves Protected Subjects inside the encrypted payload, and supports optional `SMIME_REENCRYPT_CIPHER` (`AES-CBC` default, `AES-GCM` opt-in).
+  - **Mailbox-Scoped Reply Tokens (`reply-v2`)** & 900-byte `References` pruning.
+- **MIME & Dark-Mode Safety**:
+  - Full RFC 2045 `quoted-printable` decoding/re-encoding for banner injection and `To:`/`Cc:`/`Protocol:` directive stripping, plus anti-spoofing neutralization of inbound `data-pgp-gateway-banner` divs.
+  - RFC 2047 `decodeRfc2047()` / `encodeRfc2047Header()`, atomic `multipart/related` (`start` CID) preservation, byte-for-byte `text/calendar` passthrough, and Apple Mail dark-mode-safe translucent banners.
+- **Discovery, Onboarding & Ops**:
+  - **Static Key-Card Page** at `GET /` with direct downloads at `/key.asc`, `/smime.cer`, and `/smime.pem`.
+  - **Negative Caching** (`wkd-miss:` / `smime-miss:`), **Two-Stage Parallel Racing** (including parallel S/MIME + OpenPGP discovery in `auto` mode), and **Isolate-Level Memoization** of static keys/certs.
+  - **Outbound `Autocrypt` Level 1** header emission (`EMIT_AUTOCRYPT_HEADER="true"`).
+  - **Dual-Mode `/health`**: minimal `{ status: "ok" | "degraded" }` publicly, or full secret/KV/expiry/DLQ diagnostics with `Authorization: Bearer <OUTBOUND_API_TOKEN>`.
+  - **Hardened Resend SMTPS**: per-phase timeouts (8s connect / 10s cmd / 20s DATA), `Resend-Idempotency-Key`, 1 bounded transient `4xx` retry, pre-flight wire size guardrails (19 MiB iCloud / 25 MiB outbound), and loop-safe metadata-only owner DSNs on permanent failure.
