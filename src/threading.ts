@@ -2,6 +2,7 @@ import type { ReplyTokenRecord } from "./types.js";
 
 const DEFAULT_REPLY_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
 const MAX_REFERENCES_COUNT = 20;
+const MAX_REFERENCES_BYTES = 900;
 
 function bytesToHex(bytes: Uint8Array): string {
   let out = "";
@@ -13,13 +14,17 @@ function bytesToHex(bytes: Uint8Array): string {
 
 /**
  * Computes a deterministic 10-character lowercase hex token for an external sender.
- * Deterministic tokens keep a consistent From/Reply-To address per correspondent in Apple Mail.
+ * When `recipientBaseEmail` is provided, scopes the token per mailbox (`reply-v2:...`)
+ * so multiple users on the same relay domain emailing the same correspondent never collide.
  */
 export async function computeShortReplyToken(
   senderEmail: string,
   relayDomain: string,
+  recipientBaseEmail?: string,
 ): Promise<string> {
-  const input = `reply-v1:${relayDomain.toLowerCase()}:${senderEmail.trim().toLowerCase()}`;
+  const input = recipientBaseEmail
+    ? `reply-v2:${relayDomain.toLowerCase()}:${recipientBaseEmail.trim().toLowerCase()}:${senderEmail.trim().toLowerCase()}`
+    : `reply-v1:${relayDomain.toLowerCase()}:${senderEmail.trim().toLowerCase()}`;
   const digest = new Uint8Array(
     await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)),
   );
@@ -113,12 +118,21 @@ export function isRelayGeneratedMessageId(
 }
 
 /**
- * Caps a References list to MAX_REFERENCES_COUNT while always preserving the root Message-ID
- * (index 0) and the most recent tail IDs, per RFC 5322 / JWZ threading recommendations.
+ * Caps a References list to MAX_REFERENCES_COUNT and MAX_REFERENCES_BYTES while always
+ * preserving the root Message-ID (index 0) and the most recent tail IDs (dropping oldest middle IDs),
+ * per RFC 5322 / JWZ threading recommendations and Cloudflare Email Routing's 100-entry ceiling.
  */
 function trimReferences(ids: string[]): string[] {
-  if (ids.length <= MAX_REFERENCES_COUNT) return ids;
-  return [ids[0], ...ids.slice(-(MAX_REFERENCES_COUNT - 1))];
+  let pruned =
+    ids.length <= MAX_REFERENCES_COUNT
+      ? [...ids]
+      : [ids[0], ...ids.slice(-(MAX_REFERENCES_COUNT - 1))];
+
+  while (pruned.length > 2 && pruned.join(" ").length > MAX_REFERENCES_BYTES) {
+    // Drop the oldest non-root middle entry (index 1)
+    pruned.splice(1, 1);
+  }
+  return pruned;
 }
 
 function mergeUniqueMessageIds(...lists: Array<string[] | undefined>): string[] {
@@ -139,11 +153,6 @@ function mergeUniqueMessageIds(...lists: Array<string[] | undefined>): string[] 
 
 /**
  * Builds RFC 5322 threading headers for an INBOUND message forwarded to Apple Mail / iCloud Mail.
- *
- * Key detail: Resend SMTPS (Amazon SES) overwrites the outer `Message-ID` with an SES ID.
- * By always seeding `References` with the external sender's `originalMessageId`, Apple Mail
- * preserves that exact external Message-ID inside its `References` chain when you hit Reply—
- * allowing the outbound Worker to restore the exact `In-Reply-To` on the way back out.
  */
 export function buildInboundThreadHeaders(params: {
   originalMessageId?: string | null;
@@ -161,7 +170,6 @@ export function buildInboundThreadHeaders(params: {
   const origInReplyTo = origInReplyToList[0];
   const origRefs = parseMessageIdList(params.originalReferences);
 
-  // Build ordered References: existing References + In-Reply-To + originalMessageId
   const combinedRefs = mergeUniqueMessageIds(
     origRefs,
     origInReplyTo ? [origInReplyTo] : [],
@@ -179,11 +187,6 @@ export function buildInboundThreadHeaders(params: {
 /**
  * Builds RFC 5322 threading headers for an OUTBOUND reply sent from Apple Mail through the Worker
  * back to the external correspondent.
- *
- * Restores `In-Reply-To` to the latest external (non-SES/non-gateway) Message-ID so the
- * external recipient's mail client threads the reply directly under their message, while
- * keeping Apple Mail's own Message-ID in `References` so subsequent replies stay in the same
- * single thread inside Apple Mail too.
  */
 export function buildOutboundThreadHeaders(params: {
   incomingMessageId?: string | null;
@@ -201,11 +204,9 @@ export function buildOutboundThreadHeaders(params: {
 
   const isReply = Boolean(incomingInReplyTo || incomingRefs.length > 0);
   if (!isReply) {
-    // Brand-new thread (not a reply): do NOT attach stale thread headers from an older conversation.
     return {};
   }
 
-  // Merge References from incoming Apple Mail reply (plus stored references only if they overlap)
   const storedRefs = params.storedReply?.originalReferences
     ? parseMessageIdList(params.storedReply.originalReferences)
     : [];
@@ -213,7 +214,6 @@ export function buildOutboundThreadHeaders(params: {
     ? parseMessageIdList(params.storedReply.originalMessageId)[0]
     : undefined;
 
-  // Candidate external IDs present directly in Apple Mail's headers
   const incomingChain = mergeUniqueMessageIds(
     incomingRefs,
     incomingInReplyTo ? [incomingInReplyTo] : [],
@@ -231,7 +231,6 @@ export function buildOutboundThreadHeaders(params: {
     }
   }
 
-  // Fallback to KV stored external Message-ID if Apple Mail only carried a relay/SES ID
   if (!targetInReplyTo && storedLastExt) {
     targetInReplyTo = storedLastExt;
   }

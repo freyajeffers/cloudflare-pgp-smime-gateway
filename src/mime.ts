@@ -279,7 +279,185 @@ function formatFingerprintShort(fp?: string): string {
 }
 
 /**
- * Formats a plaintext and HTML verification banner suitable for Apple Mail / iCloud Mail.
+ * Decodes RFC 2047 encoded-words (`=?charset?B|Q?...?=`) in Subject / From display names,
+ * unfolding CRLF+LWSP continuations and collapsing whitespace between adjacent encoded-words.
+ */
+export function decodeRfc2047(raw: string): string {
+  if (!raw || !raw.includes("=?")) return raw;
+  const unfolded = raw.replace(/\r?\n([ \t]+)/g, " ");
+  // Collapse whitespace strictly between adjacent encoded-words per RFC 2047 Section 6.2
+  const collapsed = unfolded.replace(/(\?=)[ \t]+(=\?)/g, "$1$2");
+  return collapsed.replace(
+    /=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g,
+    (_match, charsetRaw: string, encodingRaw: string, payload: string) => {
+      const encoding = encodingRaw.toUpperCase();
+      let bytes: Uint8Array;
+      try {
+        if (encoding === "B") {
+          bytes = base64ToBytes(payload);
+        } else {
+          // Q-encoding: '_' represents 0x20 space
+          const out: number[] = [];
+          for (let i = 0; i < payload.length; i++) {
+            const ch = payload[i];
+            if (ch === "_") {
+              out.push(0x20);
+            } else if (
+              ch === "=" &&
+              i + 2 < payload.length &&
+              /^[0-9a-fA-F]{2}$/.test(payload.slice(i + 1, i + 3))
+            ) {
+              out.push(Number.parseInt(payload.slice(i + 1, i + 3), 16));
+              i += 2;
+            } else {
+              out.push(payload.charCodeAt(i) & 0xff);
+            }
+          }
+          bytes = new Uint8Array(out);
+        }
+        const charset = charsetRaw.toLowerCase();
+        const dec = new TextDecoder(
+          charset === "utf8" ? "utf-8" : charset,
+          { fatal: false },
+        );
+        return dec.decode(bytes);
+      } catch {
+        return _match;
+      }
+    },
+  );
+}
+
+/**
+ * Encodes non-ASCII header display text using RFC 2047 UTF-8 Base64 encoded-words
+ * chunked on Unicode codepoint boundaries to stay <= 75 chars per token.
+ * Leaves pure printable ASCII untouched.
+ */
+export function encodeRfc2047Header(text: string): string {
+  const clean = text.replace(/[\r\n]+/g, " ").trim();
+  if (!clean || /^[\x20-\x7e]+$/.test(clean)) return clean;
+
+  const prefix = "=?UTF-8?B?";
+  const suffix = "?=";
+  // Max raw UTF-8 bytes per encoded-word so prefix + base64 + suffix <= 75 chars:
+  // (75 - 12) = 63 base64 chars -> 60 chars = 45 raw bytes
+  const maxRawBytes = 42;
+  const words: string[] = [];
+  let currentChars = "";
+  let currentByteLen = 0;
+
+  for (const cp of clean) {
+    const cpBytes = encoder.encode(cp);
+    if (currentByteLen + cpBytes.byteLength > maxRawBytes && currentChars.length > 0) {
+      words.push(`${prefix}${bytesToBase64(encoder.encode(currentChars))}${suffix}`);
+      currentChars = cp;
+      currentByteLen = cpBytes.byteLength;
+    } else {
+      currentChars += cp;
+      currentByteLen += cpBytes.byteLength;
+    }
+  }
+  if (currentChars.length > 0) {
+    words.push(`${prefix}${bytesToBase64(encoder.encode(currentChars))}${suffix}`);
+  }
+  return words.join(" ");
+}
+
+/**
+ * Decodes RFC 2045 Section 6.7 quoted-printable bytes into raw bytes,
+ * stripping soft line breaks (`=[ \t]*\r?\n`) and decoding `=XX` hex octets.
+ */
+export function decodeQuotedPrintableBytes(raw: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  let i = 0;
+  const isHex = (b: number) =>
+    (b >= 0x30 && b <= 0x39) ||
+    (b >= 0x41 && b <= 0x46) ||
+    (b >= 0x61 && b <= 0x66);
+  const hexVal = (b: number) =>
+    b >= 0x30 && b <= 0x39
+      ? b - 0x30
+      : b >= 0x41 && b <= 0x46
+        ? b - 0x41 + 10
+        : b - 0x61 + 10;
+
+  while (i < raw.byteLength) {
+    const b = raw[i];
+    if (b === 0x3d /* '=' */) {
+      // Check soft line break: '=' followed by optional spaces/tabs then CRLF or LF
+      let j = i + 1;
+      while (j < raw.byteLength && (raw[j] === 0x20 || raw[j] === 0x09)) {
+        j++;
+      }
+      if (j < raw.byteLength && raw[j] === 0x0d && raw[j + 1] === 0x0a) {
+        i = j + 2;
+        continue;
+      }
+      if (j < raw.byteLength && raw[j] === 0x0a) {
+        i = j + 1;
+        continue;
+      }
+      // Check '=XX' hex octet
+      if (i + 2 < raw.byteLength && isHex(raw[i + 1]) && isHex(raw[i + 2])) {
+        out.push((hexVal(raw[i + 1]) << 4) | hexVal(raw[i + 2]));
+        i += 3;
+        continue;
+      }
+    }
+    out.push(b);
+    i++;
+  }
+  return new Uint8Array(out);
+}
+
+/**
+ * Encodes a UTF-8 string into RFC 2045 quoted-printable with 76-char soft line breaks.
+ */
+export function encodeQuotedPrintable(text: string): string {
+  const bytes = encoder.encode(text);
+  let out = "";
+  let lineLen = 0;
+
+  const appendToken = (tok: string) => {
+    if (lineLen + tok.length > 75) {
+      out += "=\r\n";
+      lineLen = 0;
+    }
+    out += tok;
+    lineLen += tok.length;
+  };
+
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = bytes[i];
+    if (b === 0x0d && bytes[i + 1] === 0x0a) {
+      out += "\r\n";
+      lineLen = 0;
+      i++;
+      continue;
+    }
+    if (b === 0x0a) {
+      out += "\r\n";
+      lineLen = 0;
+      continue;
+    }
+    const isTrailingSpace =
+      (b === 0x20 || b === 0x09) &&
+      (i + 1 === bytes.byteLength || bytes[i + 1] === 0x0d || bytes[i + 1] === 0x0a);
+    if (
+      !isTrailingSpace &&
+      ((b >= 33 && b <= 60) || (b >= 62 && b <= 126) || b === 0x20 || b === 0x09)
+    ) {
+      appendToken(String.fromCharCode(b));
+    } else {
+      appendToken(`=${b.toString(16).toUpperCase().padStart(2, "0")}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Formats a plaintext and HTML verification banner suitable for Apple Mail / iCloud Mail
+ * (dark-mode safe + TOFU key-change drift warnings).
  */
 export function formatVerificationBanners(info: {
   decrypted: boolean;
@@ -318,42 +496,56 @@ export function formatVerificationBanners(info: {
   let bgColor: string;
   let borderColor: string;
 
-  switch (verification.status) {
-    case "valid":
-      badge = `${protoTag} SIGNATURE VERIFIED`;
-      accentColor = "#166534";
-      bgColor = "#f0fdf4";
-      borderColor = "#86efac";
-      break;
-    case "invalid":
-      badge = `WARNING: INVALID ${protoTag} SIGNATURE`;
-      accentColor = "#991b1b";
-      bgColor = "#fef2f2";
-      borderColor = "#fca5a5";
-      break;
-    case "no_key":
-      badge = `${protoTag} SIGNED (SENDER KEY NOT FOUND)`;
-      accentColor = "#92400e";
-      bgColor = "#fffbeb";
-      borderColor = "#fcd34d";
-      break;
-    case "error":
-      badge = `${protoTag} VERIFICATION ERROR`;
-      accentColor = "#991b1b";
-      bgColor = "#fef2f2";
-      borderColor = "#fca5a5";
-      break;
-    default:
-      badge = decrypted ? `${protoTag} DECRYPTED (UNSIGNED)` : "UNSIGNED EMAIL";
-      accentColor = "#1e40af";
-      bgColor = "#eff6ff";
-      borderColor = "#93c5fd";
-      break;
+  const hasTofuDrift = Boolean(verification.tofuDrift);
+
+  if (hasTofuDrift && verification.status === "valid") {
+    badge = `WARNING: ${protoTag} KEY CHANGED (TOFU DRIFT)`;
+    accentColor = "#b45309";
+    bgColor = "rgba(217, 119, 6, 0.14)";
+    borderColor = "rgba(217, 119, 6, 0.55)";
+  } else {
+    switch (verification.status) {
+      case "valid":
+        badge = `${protoTag} SIGNATURE VERIFIED`;
+        accentColor = "#15803d";
+        bgColor = "rgba(22, 163, 74, 0.13)";
+        borderColor = "rgba(22, 163, 74, 0.45)";
+        break;
+      case "invalid":
+        badge = `WARNING: INVALID ${protoTag} SIGNATURE`;
+        accentColor = "#b91c1c";
+        bgColor = "rgba(220, 38, 38, 0.14)";
+        borderColor = "rgba(220, 38, 38, 0.50)";
+        break;
+      case "no_key":
+        badge = `${protoTag} SIGNED (SENDER KEY NOT FOUND)`;
+        accentColor = "#b45309";
+        bgColor = "rgba(217, 119, 6, 0.14)";
+        borderColor = "rgba(217, 119, 6, 0.45)";
+        break;
+      case "error":
+        badge = `${protoTag} VERIFICATION ERROR`;
+        accentColor = "#b91c1c";
+        bgColor = "rgba(220, 38, 38, 0.14)";
+        borderColor = "rgba(220, 38, 38, 0.50)";
+        break;
+      default:
+        badge = decrypted ? `${protoTag} DECRYPTED (UNSIGNED)` : "UNSIGNED EMAIL";
+        accentColor = "#1d4ed8";
+        bgColor = "rgba(37, 99, 235, 0.12)";
+        borderColor = "rgba(37, 99, 235, 0.40)";
+        break;
+    }
   }
 
   const metaParts = [modeLabel, `Sender: ${signer}`];
   if (verification.fingerprint) {
     metaParts.push(`Key: ${fp}`);
+  }
+  if (verification.tofuDrift) {
+    metaParts.push(
+      `Previous Key: ${formatFingerprintShort(verification.tofuDrift.previousFingerprint)} (seen ${verification.tofuDrift.previousSeenAt.slice(0, 10)})`,
+    );
   }
   if (verification.wkdMethod) {
     metaParts.push(`Source: ${wkd}`);
@@ -364,7 +556,7 @@ export function formatVerificationBanners(info: {
 
   const textBanner = `[${badge}]\r\n${metaParts.join(" | ")}\r\n------------------------------------------------------------\r\n\r\n`;
 
-  const htmlBanner = `<div data-pgp-gateway-banner="1" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1.45;padding:10px 12px;margin:0 0 14px 0;border-radius:6px;border:1px solid ${borderColor};background:${bgColor};color:${accentColor};"><strong>${escapeHtml(badge)}</strong><br/><span style="opacity:0.9;">${escapeHtml(metaParts.join(" • "))}</span></div>`;
+  const htmlBanner = `<div data-pgp-gateway-banner="1" class="pgp-gw-banner" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1.45;padding:10px 12px;margin:0 0 14px 0;border-radius:6px;border:1px solid ${borderColor};background-color:${bgColor};color:inherit;"><strong style="color:${accentColor};">${escapeHtml(badge)}</strong><br/><span style="opacity:0.9;">${escapeHtml(metaParts.join(" • "))}</span></div>`;
 
   return { textBanner, htmlBanner };
 }
@@ -395,7 +587,6 @@ function injectBannerIntoLeafPart(
     return { bytes: partBytes, injected: false };
   }
 
-  // Only mutate 7bit, 8bit, binary, or base64 text parts (skip quoted-printable to avoid corrupting soft breaks)
   const sepBytes = encoder.encode(separator);
 
   if (cte === "base64") {
@@ -408,6 +599,23 @@ function injectBannerIntoLeafPart(
       const reencoded = wrapBase6476(bytesToBase64(encoder.encode(updatedText)));
       return {
         bytes: concatBytes(headerBytes, sepBytes, encoder.encode(`${reencoded}\r\n`)),
+        injected: true,
+      };
+    } catch {
+      return { bytes: partBytes, injected: false };
+    }
+  }
+
+  if (cte === "quoted-printable") {
+    try {
+      const decodedBytes = decodeQuotedPrintableBytes(bodyBytes);
+      const decodedText = decoderUtf8.decode(decodedBytes);
+      const updatedText = isPlain
+        ? banners.textBanner + decodedText
+        : insertHtmlBanner(decodedText, banners.htmlBanner);
+      const reencodedQp = encodeQuotedPrintable(updatedText);
+      return {
+        bytes: concatBytes(headerBytes, sepBytes, encoder.encode(reencodedQp)),
         injected: true,
       };
     } catch {
@@ -441,12 +649,21 @@ function injectBannerIntoLeafPart(
 }
 
 function insertHtmlBanner(html: string, htmlBanner: string): string {
-  const bodyTagMatch = html.match(/<body\b[^>]*>/i);
+  // anti-spoofing: neutralize any attacker-supplied data-pgp-gateway-banner markers in inbound HTML
+  let sanitized = html.replace(/\bdata-pgp-gateway-banner\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, 'data-pgp-untrusted="1"');
+  // Opt into Apple Mail dark-mode color-scheme support if <head> exists and meta is absent
+  if (/<head\b[^>]*>/i.test(sanitized) && !/name=["']color-scheme["']/i.test(sanitized)) {
+    sanitized = sanitized.replace(
+      /(<head\b[^>]*>)/i,
+      '$1\r\n<meta name="color-scheme" content="light dark"/><meta name="supported-color-schemes" content="light dark"/>',
+    );
+  }
+  const bodyTagMatch = sanitized.match(/<body\b[^>]*>/i);
   if (bodyTagMatch && bodyTagMatch.index !== undefined) {
     const insertAt = bodyTagMatch.index + bodyTagMatch[0].length;
-    return `${html.slice(0, insertAt)}\r\n${htmlBanner}\r\n${html.slice(insertAt)}`;
+    return `${sanitized.slice(0, insertAt)}\r\n${htmlBanner}\r\n${sanitized.slice(insertAt)}`;
   }
-  return `${htmlBanner}\r\n${html}`;
+  return `${htmlBanner}\r\n${sanitized}`;
 }
 
 /**
@@ -547,17 +764,38 @@ function walkAndInjectBanner(
           : ""
       ).toLowerCase();
 
+      // RFC 2387 multipart/related: if `start` parameter is set, only mutate the matching root part
+      const isRelated = ctLower.startsWith("multipart/related");
+      const relatedStartMatch = isRelated
+        ? contentType.match(/\bstart\s*=\s*(?:"([^"]+)"|([^;\s]+))/i)
+        : null;
+      const relatedStartCid = (relatedStartMatch?.[1] || relatedStartMatch?.[2] || "")
+        .trim()
+        .replace(/^<|>$/g, "")
+        .toLowerCase();
+      const partCid = (
+        partSplit.separator
+          ? getHeaderValue(partSplit.headerBytes, "content-id") || ""
+          : ""
+      )
+        .trim()
+        .replace(/^<|>$/g, "")
+        .toLowerCase();
+      const allowPartMutation =
+        !isRelated || !relatedStartCid || partCid === relatedStartCid;
+
       let updatedPart = partBytes;
       if (
-        partCt.startsWith("multipart/alternative") ||
-        partCt.startsWith("multipart/related")
+        allowPartMutation &&
+        (partCt.startsWith("multipart/alternative") ||
+          partCt.startsWith("multipart/related"))
       ) {
         updatedPart = walkAndInjectBanner(partBytes, banners, depth + 1);
-      } else if (partCt.startsWith("text/plain") && !injectedPlain) {
+      } else if (allowPartMutation && partCt.startsWith("text/plain") && !injectedPlain) {
         const res = injectBannerIntoLeafPart(partBytes, banners);
         updatedPart = res.bytes;
         injectedPlain = res.injected;
-      } else if (partCt.startsWith("text/html") && !injectedHtml) {
+      } else if (allowPartMutation && partCt.startsWith("text/html") && !injectedHtml) {
         const res = injectBannerIntoLeafPart(partBytes, banners);
         updatedPart = res.bytes;
         injectedHtml = res.injected;
@@ -869,7 +1107,12 @@ export function wrapEntityWithRfc5322Headers(params: {
   }
   if (params.extraHeaders) {
     for (const [k, v] of Object.entries(params.extraHeaders)) {
-      headers.push(`${sanitizeHeaderValue(k)}: ${sanitizeHeaderValue(v)}`);
+      const cleanName = sanitizeHeaderValue(k);
+      const isFoldedRfc5322 =
+        cleanName.toLowerCase() === "autocrypt" &&
+        v.includes("\r\n ") &&
+        !/\r?\n[^ \t]/.test(v);
+      headers.push(`${cleanName}: ${isFoldedRfc5322 ? v : sanitizeHeaderValue(v)}`);
     }
   }
 
@@ -916,7 +1159,12 @@ export function buildMultipartEncryptedEmailBytes(params: {
   }
   if (params.extraHeaders) {
     for (const [k, v] of Object.entries(params.extraHeaders)) {
-      headers.push(`${sanitizeHeaderValue(k)}: ${sanitizeHeaderValue(v)}`);
+      const cleanName = sanitizeHeaderValue(k);
+      const isFoldedRfc5322 =
+        cleanName.toLowerCase() === "autocrypt" &&
+        v.includes("\r\n ") &&
+        !/\r?\n[^ \t]/.test(v);
+      headers.push(`${cleanName}: ${isFoldedRfc5322 ? v : sanitizeHeaderValue(v)}`);
     }
   }
 
@@ -1563,20 +1811,20 @@ function processLeafPartForComposeDirectives(
 
   let bodyUtf8: string;
   let wasBase64 = false;
+  let wasQp = false;
   if (cte === "base64") {
     wasBase64 = true;
     try {
-      const decodedBytes = base64ToBytes(decoder.decode(split.bodyBytes));
+      const decodedBytes = base64ToBytes(decoderAscii.decode(split.bodyBytes));
       bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(decodedBytes);
     } catch {
       return { bytes: partBytes, stripped: false };
     }
-  } else if (
-    cte === "7bit" ||
-    cte === "8bit" ||
-    cte === "binary" ||
-    cte === "quoted-printable"
-  ) {
+  } else if (cte === "quoted-printable") {
+    wasQp = true;
+    const decodedBytes = decodeQuotedPrintableBytes(split.bodyBytes);
+    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(decodedBytes);
+  } else if (cte === "7bit" || cte === "8bit" || cte === "binary") {
     bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
   } else {
     return { bytes: partBytes, stripped: false };
@@ -1587,13 +1835,23 @@ function processLeafPartForComposeDirectives(
     : stripComposeDirectivesFromHtml(bodyUtf8);
   if (!parsed) return { bytes: partBytes, stripped: false };
 
-  const updatedText = isPlain
+  let updatedText = isPlain
     ? (parsed as { cleanedText: string }).cleanedText
     : (parsed as { cleanedHtml: string }).cleanedHtml;
 
+  // Strip echoed internal verification banner from quoted outbound reply HTML
+  if (!isPlain && updatedText.includes('data-pgp-gateway-banner="1"')) {
+    updatedText = updatedText.replace(
+      /<div\b[^>]*data-pgp-gateway-banner="1"[^>]*>[\s\S]*?<\/div>\s*/gi,
+      "",
+    );
+  }
+
   const newBodyBytes = wasBase64
-    ? encoder.encode(wrapBase64Lines(bytesToBase64(encoder.encode(updatedText))))
-    : encoder.encode(updatedText);
+    ? encoder.encode(wrapBase6476(bytesToBase64(encoder.encode(updatedText))))
+    : wasQp
+      ? encoder.encode(encodeQuotedPrintable(updatedText))
+      : encoder.encode(updatedText);
 
   return {
     to: parsed.to,

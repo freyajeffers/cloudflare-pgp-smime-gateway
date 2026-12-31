@@ -9,6 +9,8 @@ export type OutboundProtocolPreference = "auto" | "pgp" | "smime";
 
 export type ReplyAddressStyle = "auto" | "short_token" | "encoded_out";
 
+export type SmimeCipher = "AES-CBC" | "AES-GCM";
+
 export type KeyDiscoveryMethod =
   | "kv_override"
   | "kv_cache"
@@ -28,14 +30,30 @@ export interface ReplyTokenRecord {
   senderDisplayName?: string;
   /** Protocol used by the external correspondent so replies auto-match ("pgp" | "smime") */
   preferredProtocol?: CryptoProtocol;
+  /** Optional mailbox owner base address for multi-user token scoping */
+  ownerRoute?: string;
   originalMessageId?: string;
   originalReferences?: string;
   subject?: string;
   updatedAt: string;
 }
 
+export interface TofuRecord {
+  protocol: CryptoProtocol;
+  fingerprint: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  source?: string;
+}
+
+export interface TofuDriftInfo {
+  previousFingerprint: string;
+  previousSeenAt: string;
+  previousSource?: string;
+}
+
 export interface Env {
-  /** Optional KV namespace for per-recipient routing configs, short reply tokens, S/MIME cert cache, and key discovery caching */
+  /** Optional KV namespace for per-recipient routing configs, short reply tokens, S/MIME cert cache, TOFU, and key discovery caching */
   PGP_ROUTING_KV?: KVNamespace;
 
   /** Resend API key (used as SMTP password for smtp.resend.com:465) */
@@ -45,7 +63,7 @@ export interface Env {
   /** Optional custom Resend SMTP port (defaults to 465 implicit TLS) */
   RESEND_SMTP_PORT?: string;
 
-  /** Default user's ASCII-armored OpenPGP public key (for WKD serving and retain_encryption mode) */
+  /** Default user's ASCII-armored OpenPGP public key (for WKD serving, key-card page, Autocrypt, and retain_encryption mode) */
   PGP_PUBLIC_KEY: string;
   /** Default user's ASCII-armored OpenPGP private key (for inbound decryption AND outbound signing) */
   PGP_PRIVATE_KEY: string;
@@ -58,8 +76,10 @@ export interface Env {
   SMIME_PRIVATE_KEY_PEM?: string;
   /** Optional trusted CA certificate bundle PEM for strict S/MIME chain validation */
   SMIME_TRUSTED_CA_PEM?: string;
+  /** Optional S/MIME cipher for reencrypt_smime mode ("AES-CBC" default for max compatibility, or "AES-GCM") */
+  SMIME_REENCRYPT_CIPHER?: SmimeCipher;
 
-  /** Optional Bearer token protecting POST /send outbound HTTP API */
+  /** Optional Bearer token protecting POST /send, /admin/kv, and authenticated GET /health diagnostics */
   OUTBOUND_API_TOKEN?: string;
 
   /** Domain/subdomain routed to this Email Worker (e.g. pgp.example.com) */
@@ -102,10 +122,20 @@ export interface Env {
   PROTECT_SUBJECT?: string;
   /** Max inbound raw size in bytes before rejection (~18 MiB keeps armored/base64 output under 25 MiB) */
   MAX_RAW_BYTES?: string;
+  /** Max outbound wire payload size in bytes before Resend SMTPS transmission (default: 25 MiB) */
+  MAX_OUTBOUND_WIRE_BYTES?: string;
+  /** Max inbound decrypted relay payload size in bytes for iCloud Mail 20 MB headroom (default: 19 MiB) */
+  MAX_INBOUND_RELAY_BYTES?: string;
   /** When "true", outbound relay fails closed if no public key/cert is found via any discovery method */
   OUTBOUND_REQUIRE_ENCRYPTION?: string;
   /** Cache TTL in seconds for discovered public keys stored in KV */
   WKD_CACHE_TTL_SECONDS?: string;
+  /** Short TTL in seconds for negative key/cert discovery caching (default: 900s PGP, 1800s S/MIME) */
+  NEGATIVE_CACHE_TTL_SECONDS?: string;
+  /** When "true" (default), emits RFC Autocrypt Level 1 header on outbound OpenPGP mail */
+  EMIT_AUTOCRYPT_HEADER?: string;
+  /** When "true" (default), sends a loop-safe metadata-only DSN to DEFAULT_DESTINATION on permanent outbound failures */
+  SEND_OWNER_DSN_ON_FAILURE?: string;
   /**
    * Comma-separated OpenPGP key discovery waterfall order.
    * Supported: wkd, dane, keys_openpgp_org, mailvelope, proton_hkp, ubuntu_hkp, autocrypt_cache
@@ -154,6 +184,8 @@ export interface SignatureVerificationResult {
   signerEmail?: string;
   wkdMethod?: string;
   detail?: string;
+  /** Populated when a verified sender's key/certificate fingerprint changed compared to TOFU KV history */
+  tofuDrift?: TofuDriftInfo;
 }
 
 export interface InboundProcessResult {
