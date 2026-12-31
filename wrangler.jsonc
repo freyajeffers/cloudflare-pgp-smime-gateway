@@ -3,21 +3,16 @@
   "name": "pgp-email-router",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-27",
-  // Note: Both example.com and family.example use iCloud Mail on their apex MX records.
-  // Route inbound PGP mail on a dedicated subdomain (e.g. cf-bounce.example.com or pgp.example.com)
-  // so apex iCloud Mail remains untouched.
+  // Outgoing mail is delivered over Resend SMTPS (smtp.resend.com:465 via cloudflare:sockets)
+  // so arbitrary external recipients and full RFC 3156 PGP/MIME work on the Workers Free plan.
   //
-  // On Workers Paid with an onboarded Email Sending domain, keep `send_email` unrestricted
-  // so outbound POST /send can deliver to arbitrary external recipients discovered via WKD.
-  // On Workers Free (or Email Routing-only), Cloudflare restricts delivery to verified destination addresses.
-  "send_email": [
-    {
-      "name": "EMAIL"
-    }
-  ],
-  // Optional KV namespace for multi-alias routing configs and WKD key caching.
+  // Both example.com and family.example use iCloud Mail on their apex MX records.
+  // Route inbound mail to this Worker on cf-bounce.example.com (already has CF Email MX)
+  // or another dedicated subdomain so apex iCloud Mail remains untouched.
+  //
+  // Optional KV namespace for per-recipient routing configs (including per-alias inboundMode)
+  // and WKD public key caching:
   // Create with: npx wrangler kv namespace create PGP_ROUTING_KV
-  // Then uncomment and replace the placeholder ID below.
   // "kv_namespaces": [
   //   {
   //     "binding": "PGP_ROUTING_KV",
@@ -27,11 +22,17 @@
   "vars": {
     "RELAY_DOMAIN": "cf-bounce.example.com",
     "RELAY_FROM": "pgp-relay@cf-bounce.example.com",
+    "INBOUND_TARGET_DOMAIN": "example.com",
     "DEFAULT_DESTINATION": "me@example.com",
+    // Set to "decrypt_to_plaintext" (verify & decrypt to plaintext) OR "retain_encryption" (keep/add PGP encryption)
+    "INBOUND_MODE": "decrypt_to_plaintext",
     "PROTECT_SUBJECT": "false",
     "MAX_RAW_BYTES": "18000000",
     "OUTBOUND_REQUIRE_ENCRYPTION": "false",
     "WKD_CACHE_TTL_SECONDS": "3600",
-    "ALLOWED_OUTBOUND_SENDERS": "me@example.com,owner@family.example,owner@external.example"
+    "REQUIRE_OUTBOUND_AUTH": "true",
+    "ALLOWED_OUTBOUND_SENDERS": "me@example.com,owner@family.example,owner@external.example",
+    "RESEND_SMTP_HOST": "smtp.resend.com",
+    "RESEND_SMTP_PORT": "465"
   }
 }

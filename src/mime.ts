@@ -128,6 +128,22 @@ export function unfoldHeaders(headerBytes: Uint8Array): string[] {
 }
 
 /**
+ * Reads a single header value (case-insensitive) from raw header bytes.
+ */
+export function getHeaderValue(
+  headerBytes: Uint8Array,
+  headerName: string,
+): string | null {
+  const target = `${headerName.toLowerCase()}:`;
+  for (const line of unfoldHeaders(headerBytes)) {
+    if (line.toLowerCase().startsWith(target)) {
+      return line.slice(target.length).replace(/\r?\n[ \t]+/g, " ").trim();
+    }
+  }
+  return null;
+}
+
+/**
  * Extracts MIME-entity headers from the raw header block and concatenates them
  * with untouched raw body bytes so 8bit attachments survive bit-for-bit intact.
  */
@@ -163,14 +179,49 @@ export function buildInnerMimeEntityBytes(
   return concatBytes(headerPrefix, bodyBytes);
 }
 
+/**
+ * Strips Protected Headers (Subject/From/To/Date/Message-ID) from a decrypted inner MIME entity
+ * so they are not duplicated when wrapped with outer RFC 5322 headers, while keeping all MIME
+ * entity headers and untouched 8bit body bytes. Also returns the restored Subject if found.
+ */
+export function normalizeDecryptedMimeEntity(decryptedBytes: Uint8Array): {
+  mimeEntityBytes: Uint8Array;
+  restoredSubject?: string;
+} {
+  const { headerBytes, bodyBytes, separator } = splitRawEmailBytes(decryptedBytes);
+  if (!separator) {
+    // Plain body with no MIME headers
+    const prefix = encoder.encode(
+      'Content-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n',
+    );
+    return { mimeEntityBytes: concatBytes(prefix, decryptedBytes) };
+  }
+
+  const unfolded = unfoldHeaders(headerBytes);
+  const looksLikeHeaders = unfolded.some((line) =>
+    /^[a-zA-Z0-9-]+:\s*/.test(line),
+  );
+  if (!looksLikeHeaders) {
+    const prefix = encoder.encode(
+      'Content-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n',
+    );
+    return { mimeEntityBytes: concatBytes(prefix, decryptedBytes) };
+  }
+
+  const restoredSubject = getHeaderValue(headerBytes, "subject") ?? undefined;
+  const mimeEntityBytes = buildInnerMimeEntityBytes(headerBytes, bodyBytes);
+  return { mimeEntityBytes, restoredSubject };
+}
+
 const BEGIN_PGP_MESSAGE_BYTES = encoder.encode("-----BEGIN PGP MESSAGE-----");
+const END_PGP_MESSAGE_BYTES = encoder.encode("-----END PGP MESSAGE-----");
 const BEGIN_PGP_SIGNED_BYTES = encoder.encode("-----BEGIN PGP SIGNED MESSAGE-----");
 
 /**
- * Detects whether an incoming message is already PGP/MIME or inline PGP encrypted
+ * Detects whether an incoming message is PGP/MIME or inline PGP encrypted
  * using binary-safe byte scanning.
  */
-export function detectAlreadyEncrypted(
+export function detectEncryptedKind(
   contentType: string,
   bodyBytes: Uint8Array,
 ): "pgpmime" | "inline" | null {
@@ -181,7 +232,7 @@ export function detectAlreadyEncrypted(
   ) {
     return "pgpmime";
   }
-  const preview = bodyBytes.subarray(0, Math.min(bodyBytes.byteLength, 8192));
+  const preview = bodyBytes.subarray(0, Math.min(bodyBytes.byteLength, 16384));
   if (indexOfBytes(preview, BEGIN_PGP_MESSAGE_BYTES) !== -1) {
     return "inline";
   }
@@ -207,6 +258,93 @@ export function extractMimeBoundary(contentType: string): string | null {
 }
 
 /**
+ * Binary-safe extractor for RFC 3156 `multipart/encrypted; protocol="application/pgp-encrypted"`.
+ * Returns Part 2's ASCII-armored ciphertext string or raw binary OpenPGP bytes.
+ */
+export function extractMultipartEncryptedPayload(
+  contentType: string,
+  bodyBytes: Uint8Array,
+): { armored?: string; binary?: Uint8Array } | null {
+  const ctLower = contentType.toLowerCase();
+  if (
+    !ctLower.includes("multipart/encrypted") ||
+    !ctLower.includes("application/pgp-encrypted")
+  ) {
+    return null;
+  }
+
+  const boundary = extractMimeBoundary(contentType);
+  if (!boundary) return null;
+
+  const delimBytes = encoder.encode(`--${boundary}`);
+  const firstIdx = indexOfBytes(bodyBytes, delimBytes, 0);
+  if (firstIdx === -1) return null;
+
+  const secondIdx = indexOfBytes(
+    bodyBytes,
+    delimBytes,
+    firstIdx + delimBytes.byteLength,
+  );
+  if (secondIdx === -1) return null;
+
+  let part2Start = secondIdx + delimBytes.byteLength;
+  if (bodyBytes[part2Start] === 0x0d && bodyBytes[part2Start + 1] === 0x0a) {
+    part2Start += 2;
+  } else if (bodyBytes[part2Start] === 0x0a) {
+    part2Start += 1;
+  } else {
+    return null;
+  }
+
+  const closeDelimBytes = encoder.encode(`--${boundary}--`);
+  const closeIdx = indexOfBytes(bodyBytes, closeDelimBytes, part2Start);
+  if (closeIdx === -1) return null;
+
+  let part2End = closeIdx;
+  if (
+    part2End >= 2 &&
+    bodyBytes[part2End - 2] === 0x0d &&
+    bodyBytes[part2End - 1] === 0x0a
+  ) {
+    part2End -= 2;
+  } else if (part2End >= 1 && bodyBytes[part2End - 1] === 0x0a) {
+    part2End -= 1;
+  }
+
+  const part2Raw = bodyBytes.subarray(part2Start, part2End);
+  const { bodyBytes: cipherBytes } = splitRawEmailBytes(part2Raw);
+
+  if (indexOfBytes(cipherBytes, BEGIN_PGP_MESSAGE_BYTES) !== -1) {
+    const startIdx = indexOfBytes(cipherBytes, BEGIN_PGP_MESSAGE_BYTES);
+    const endIdx = indexOfBytes(cipherBytes, END_PGP_MESSAGE_BYTES, startIdx);
+    if (endIdx !== -1) {
+      const block = cipherBytes.subarray(
+        startIdx,
+        endIdx + END_PGP_MESSAGE_BYTES.byteLength,
+      );
+      return { armored: decoderAscii.decode(block).trim() };
+    }
+  }
+
+  return cipherBytes.byteLength > 0 ? { binary: cipherBytes } : null;
+}
+
+/**
+ * Extracts an inline ASCII-armored `-----BEGIN PGP MESSAGE-----` block from raw body bytes.
+ */
+export function extractInlinePgpMessage(bodyBytes: Uint8Array): string | null {
+  const startIdx = indexOfBytes(bodyBytes, BEGIN_PGP_MESSAGE_BYTES);
+  if (startIdx === -1) return null;
+  const endIdx = indexOfBytes(bodyBytes, END_PGP_MESSAGE_BYTES, startIdx);
+  if (endIdx === -1) return null;
+  return decoderAscii
+    .decode(
+      bodyBytes.subarray(startIdx, endIdx + END_PGP_MESSAGE_BYTES.byteLength),
+    )
+    .trim();
+}
+
+/**
  * Binary-safe extractor for RFC 3156 `multipart/signed; protocol="application/pgp-signature"`.
  * Returns Part 1's exact raw bytes (for detached signature verification) and Part 2's armored signature.
  */
@@ -229,7 +367,6 @@ export function extractMultipartSignedParts(
   const firstIdx = indexOfBytes(bodyBytes, delimBytes, 0);
   if (firstIdx === -1) return null;
 
-  // Advance past first boundary line (CRLF or LF)
   let part1Start = firstIdx + delimBytes.byteLength;
   if (bodyBytes[part1Start] === 0x0d && bodyBytes[part1Start + 1] === 0x0a) {
     part1Start += 2;
@@ -239,8 +376,6 @@ export function extractMultipartSignedParts(
     return null;
   }
 
-  // Find second boundary delimiter; per RFC 2046 / RFC 3156 the CRLF immediately preceding
-  // `--boundary` belongs to the boundary delimiter, NOT to Part 1's signed payload.
   const secondIdx = indexOfBytes(bodyBytes, delimBytes, part1Start);
   if (secondIdx === -1) return null;
 
@@ -257,7 +392,6 @@ export function extractMultipartSignedParts(
 
   const signedEntityBytes = bodyBytes.subarray(part1Start, part1End);
 
-  // Advance past second boundary line into Part 2 (the detached signature MIME part)
   let part2Start = secondIdx + delimBytes.byteLength;
   if (bodyBytes[part2Start] === 0x0d && bodyBytes[part2Start + 1] === 0x0a) {
     part2Start += 2;
@@ -350,7 +484,7 @@ export function buildMultipartSignedEntityBytes(params: {
 
 /**
  * Wraps an already-constructed MIME entity (headers + body) with top-level RFC 5322
- * envelope headers (used for signed-only outbound mail).
+ * envelope headers (used for signed-only outbound mail and decrypted plaintext inbound mail).
  */
 export function wrapEntityWithRfc5322Headers(params: {
   fromHeader: string;
@@ -388,7 +522,10 @@ export function wrapEntityWithRfc5322Headers(params: {
     }
   }
 
-  return concatBytes(encoder.encode(`${headers.join("\r\n")}\r\n`), params.mimeEntityBytes);
+  return concatBytes(
+    encoder.encode(`${headers.join("\r\n")}\r\n`),
+    params.mimeEntityBytes,
+  );
 }
 
 /**
@@ -471,6 +608,18 @@ export function base64ToBytes(b64: string): Uint8Array {
     out[i] = binaryStr.charCodeAt(i);
   }
   return out;
+}
+
+/**
+ * Encodes a Uint8Array to standard Base64 chunk-safely (no stack overflow on large payloads).
+ */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binaryStr = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    binaryStr += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binaryStr);
 }
 
 /**
