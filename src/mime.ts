@@ -1,7 +1,11 @@
-import type { OutboundAttachmentInput } from "./types.js";
+import type {
+  OutboundAttachmentInput,
+  SignatureVerificationResult,
+} from "./types.js";
 
 const encoder = new TextEncoder();
 const decoderAscii = new TextDecoder("latin1");
+const decoderUtf8 = new TextDecoder("utf-8", { fatal: false });
 
 export const CRLF = encoder.encode("\r\n");
 export const CRLF_CRLF = encoder.encode("\r\n\r\n");
@@ -47,9 +51,11 @@ export function indexOfBytes(
 }
 
 /**
- * Wraps a Uint8Array in a ReadableStream<Uint8Array> for binary-safe EmailMessage transmission.
+ * Wraps a Uint8Array in a ReadableStream<Uint8Array> for binary-safe streaming.
  */
-export function bytesToReadableStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+export function bytesToReadableStream(
+  bytes: Uint8Array,
+): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(bytes);
@@ -137,7 +143,10 @@ export function getHeaderValue(
   const target = `${headerName.toLowerCase()}:`;
   for (const line of unfoldHeaders(headerBytes)) {
     if (line.toLowerCase().startsWith(target)) {
-      return line.slice(target.length).replace(/\r?\n[ \t]+/g, " ").trim();
+      return line
+        .slice(target.length)
+        .replace(/\r?\n[ \t]+/g, " ")
+        .trim();
     }
   }
   return null;
@@ -190,7 +199,6 @@ export function normalizeDecryptedMimeEntity(decryptedBytes: Uint8Array): {
 } {
   const { headerBytes, bodyBytes, separator } = splitRawEmailBytes(decryptedBytes);
   if (!separator) {
-    // Plain body with no MIME headers
     const prefix = encoder.encode(
       'Content-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n',
     );
@@ -211,6 +219,358 @@ export function normalizeDecryptedMimeEntity(decryptedBytes: Uint8Array): {
   const restoredSubject = getHeaderValue(headerBytes, "subject") ?? undefined;
   const mimeEntityBytes = buildInnerMimeEntityBytes(headerBytes, bodyBytes);
   return { mimeEntityBytes, restoredSubject };
+}
+
+/**
+ * Encodes an external sender email into an outbound gateway subaddress so hitting
+ * Reply in Apple Mail / iCloud Mail automatically routes back through the Worker:
+ *   alice@example.com -> out+alice=example.com@pgp.example.com
+ */
+export function encodeOutboundReplyAddress(
+  externalEmail: string,
+  relayDomain: string,
+): string {
+  const clean = sanitizeHeaderValue(externalEmail);
+  const angleMatch = clean.match(/<([^<>\s]+@[^<>\s]+)>/);
+  const bare = (angleMatch ? angleMatch[1] : clean).toLowerCase();
+  const atIdx = bare.lastIndexOf("@");
+  if (atIdx <= 0 || atIdx === bare.length - 1) {
+    return `out@${relayDomain.toLowerCase()}`;
+  }
+  const local = bare.slice(0, atIdx).replace(/=/g, "_eq_");
+  const domain = bare.slice(atIdx + 1);
+  return `out+${local}=${domain}@${relayDomain.toLowerCase()}`;
+}
+
+/**
+ * Formats a From or Reply-To header carrying the original sender's display name
+ * paired with a gateway address on the verified relay domain.
+ */
+export function buildRewrittenSenderHeader(
+  originalFrom: string,
+  gatewayAddress: string,
+  suffix = "",
+): string {
+  const clean = sanitizeHeaderValue(originalFrom);
+  const displayMatch = clean.match(/^"?([^"<]+?)"?\s*<[^>]+>/);
+  const baseName = displayMatch
+    ? displayMatch[1].trim()
+    : clean.replace(/[<>"]/g, "");
+  const label = suffix ? `${baseName} ${suffix}` : baseName;
+  const escapedLabel = label.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `"${escapedLabel}" <${gatewayAddress}>`;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatFingerprintShort(fp?: string): string {
+  if (!fp) return "N/A";
+  const clean = fp.replace(/\s+/g, "").toUpperCase();
+  if (clean.length >= 16) {
+    return `${clean.slice(0, 4)} ${clean.slice(4, 8)} ... ${clean.slice(-8, -4)} ${clean.slice(-4)}`;
+  }
+  return clean;
+}
+
+/**
+ * Formats a plaintext and HTML verification banner suitable for Apple Mail / iCloud Mail.
+ */
+export function formatVerificationBanners(info: {
+  decrypted: boolean;
+  verification: SignatureVerificationResult;
+}): { textBanner: string; htmlBanner: string } {
+  const { decrypted, verification } = info;
+  const isSmime = Boolean(verification.wkdMethod?.startsWith("smime") || verification.wkdMethod === "dane_smimea");
+  const protoTag = isSmime ? "S/MIME" : "PGP";
+  const modeLabel = decrypted ? `Decrypted by ${protoTag} Gateway` : "Plaintext Inbound";
+  const signer = verification.signerEmail || "unknown";
+  const fp = formatFingerprintShort(verification.fingerprint);
+  const methodLabels: Record<string, string> = {
+    advanced: "WKD (advanced)",
+    direct: "WKD (direct)",
+    kv_cache: "KV cache",
+    kv_override: "KV pinned key",
+    dane: "DANE OPENPGPKEY (DNSSEC)",
+    keys_openpgp_org: "keys.openpgp.org (VKS)",
+    mailvelope: "Mailvelope Key Server",
+    proton_hkp: "Proton Key API (HKP)",
+    ubuntu_hkp: "Ubuntu Keyserver (HKP)",
+    autocrypt_cache: "Autocrypt (TOFU cache)",
+    smime_ca_verified: "S/MIME X.509 (CA-verified)",
+    smime_cms_tofu: "S/MIME X.509 (CMS TOFU)",
+    smime_cms: "S/MIME CMS",
+    smime_kv_cache: "S/MIME KV cert cache",
+    dane_smimea: "DANE SMIMEA (DNSSEC)",
+    override: "Explicit override",
+  };
+  const wkd = verification.wkdMethod
+    ? methodLabels[verification.wkdMethod] || verification.wkdMethod
+    : "Key Discovery";
+
+  let badge: string;
+  let accentColor: string;
+  let bgColor: string;
+  let borderColor: string;
+
+  switch (verification.status) {
+    case "valid":
+      badge = `${protoTag} SIGNATURE VERIFIED`;
+      accentColor = "#166534";
+      bgColor = "#f0fdf4";
+      borderColor = "#86efac";
+      break;
+    case "invalid":
+      badge = `WARNING: INVALID ${protoTag} SIGNATURE`;
+      accentColor = "#991b1b";
+      bgColor = "#fef2f2";
+      borderColor = "#fca5a5";
+      break;
+    case "no_key":
+      badge = `${protoTag} SIGNED (SENDER KEY NOT FOUND)`;
+      accentColor = "#92400e";
+      bgColor = "#fffbeb";
+      borderColor = "#fcd34d";
+      break;
+    case "error":
+      badge = `${protoTag} VERIFICATION ERROR`;
+      accentColor = "#991b1b";
+      bgColor = "#fef2f2";
+      borderColor = "#fca5a5";
+      break;
+    default:
+      badge = decrypted ? `${protoTag} DECRYPTED (UNSIGNED)` : "UNSIGNED EMAIL";
+      accentColor = "#1e40af";
+      bgColor = "#eff6ff";
+      borderColor = "#93c5fd";
+      break;
+  }
+
+  const metaParts = [modeLabel, `Sender: ${signer}`];
+  if (verification.fingerprint) {
+    metaParts.push(`Key: ${fp}`);
+  }
+  if (verification.wkdMethod) {
+    metaParts.push(`Source: ${wkd}`);
+  }
+  if (verification.detail && verification.status !== "valid") {
+    metaParts.push(`Note: ${verification.detail}`);
+  }
+
+  const textBanner = `[${badge}]\r\n${metaParts.join(" | ")}\r\n------------------------------------------------------------\r\n\r\n`;
+
+  const htmlBanner = `<div data-pgp-gateway-banner="1" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1.45;padding:10px 12px;margin:0 0 14px 0;border-radius:6px;border:1px solid ${borderColor};background:${bgColor};color:${accentColor};"><strong>${escapeHtml(badge)}</strong><br/><span style="opacity:0.9;">${escapeHtml(metaParts.join(" • "))}</span></div>`;
+
+  return { textBanner, htmlBanner };
+}
+
+/**
+ * Injects a visible verification banner into a single text/plain or text/html MIME part
+ * while leaving binary/attachment parts and non-7bit/8bit transfer encodings untouched
+ * (or safely decoding/re-encoding base64 text parts).
+ */
+function injectBannerIntoLeafPart(
+  partBytes: Uint8Array,
+  banners: { textBanner: string; htmlBanner: string },
+): { bytes: Uint8Array; injected: boolean } {
+  const { headerBytes, bodyBytes, separator } = splitRawEmailBytes(partBytes);
+  if (!separator) return { bytes: partBytes, injected: false };
+
+  const contentType = (getHeaderValue(headerBytes, "content-type") || "text/plain").toLowerCase();
+  const cte = (getHeaderValue(headerBytes, "content-transfer-encoding") || "7bit").toLowerCase();
+  const disposition = (getHeaderValue(headerBytes, "content-disposition") || "").toLowerCase();
+
+  // Never touch attachments or non-text binary parts
+  if (disposition.startsWith("attachment")) {
+    return { bytes: partBytes, injected: false };
+  }
+  const isPlain = contentType.startsWith("text/plain");
+  const isHtml = contentType.startsWith("text/html");
+  if (!isPlain && !isHtml) {
+    return { bytes: partBytes, injected: false };
+  }
+
+  // Only mutate 7bit, 8bit, binary, or base64 text parts (skip quoted-printable to avoid corrupting soft breaks)
+  const sepBytes = encoder.encode(separator);
+
+  if (cte === "base64") {
+    try {
+      const decodedBytes = base64ToBytes(decoderAscii.decode(bodyBytes));
+      const decodedText = decoderUtf8.decode(decodedBytes);
+      const updatedText = isPlain
+        ? banners.textBanner + decodedText
+        : insertHtmlBanner(decodedText, banners.htmlBanner);
+      const reencoded = wrapBase6476(bytesToBase64(encoder.encode(updatedText)));
+      return {
+        bytes: concatBytes(headerBytes, sepBytes, encoder.encode(`${reencoded}\r\n`)),
+        injected: true,
+      };
+    } catch {
+      return { bytes: partBytes, injected: false };
+    }
+  }
+
+  if (cte !== "7bit" && cte !== "8bit" && cte !== "binary") {
+    return { bytes: partBytes, injected: false };
+  }
+
+  if (isPlain) {
+    return {
+      bytes: concatBytes(
+        headerBytes,
+        sepBytes,
+        encoder.encode(banners.textBanner),
+        bodyBytes,
+      ),
+      injected: true,
+    };
+  }
+
+  // text/html
+  const htmlText = decoderUtf8.decode(bodyBytes);
+  const updatedHtml = insertHtmlBanner(htmlText, banners.htmlBanner);
+  return {
+    bytes: concatBytes(headerBytes, sepBytes, encoder.encode(updatedHtml)),
+    injected: true,
+  };
+}
+
+function insertHtmlBanner(html: string, htmlBanner: string): string {
+  const bodyTagMatch = html.match(/<body\b[^>]*>/i);
+  if (bodyTagMatch && bodyTagMatch.index !== undefined) {
+    const insertAt = bodyTagMatch.index + bodyTagMatch[0].length;
+    return `${html.slice(0, insertAt)}\r\n${htmlBanner}\r\n${html.slice(insertAt)}`;
+  }
+  return `${htmlBanner}\r\n${html}`;
+}
+
+/**
+ * Binary-safe MIME walker that injects the PGP/WKD verification banner into `text/plain`
+ * and `text/html` parts of a MIME entity (including nested `multipart/mixed` and
+ * `multipart/alternative`) while leaving every binary/8bit attachment part untouched byte-for-byte.
+ */
+export function injectVerificationBannerBytes(
+  mimeEntityBytes: Uint8Array,
+  info: { decrypted: boolean; verification: SignatureVerificationResult },
+): Uint8Array {
+  const banners = formatVerificationBanners(info);
+  return walkAndInjectBanner(mimeEntityBytes, banners, 0);
+}
+
+function walkAndInjectBanner(
+  entityBytes: Uint8Array,
+  banners: { textBanner: string; htmlBanner: string },
+  depth: number,
+): Uint8Array {
+  if (depth > 4) return entityBytes;
+
+  const { headerBytes, bodyBytes, separator } = splitRawEmailBytes(entityBytes);
+  if (!separator) return entityBytes;
+
+  const contentType = getHeaderValue(headerBytes, "content-type") || "text/plain";
+  const ctLower = contentType.toLowerCase();
+
+  if (
+    ctLower.startsWith("multipart/alternative") ||
+    ctLower.startsWith("multipart/mixed") ||
+    ctLower.startsWith("multipart/related")
+  ) {
+    const boundary = extractMimeBoundary(contentType);
+    if (!boundary) return entityBytes;
+
+    const delimBytes = encoder.encode(`--${boundary}`);
+    const closeDelimBytes = encoder.encode(`--${boundary}--`);
+
+    const segments: Uint8Array[] = [];
+    let cursor = 0;
+    let firstDelim = indexOfBytes(bodyBytes, delimBytes, 0);
+    if (firstDelim === -1) return entityBytes;
+
+    // Preamble before first boundary
+    segments.push(bodyBytes.subarray(0, firstDelim));
+    cursor = firstDelim;
+
+    let injectedPlain = false;
+    let injectedHtml = false;
+
+    while (cursor < bodyBytes.byteLength) {
+      // Check if we hit closing boundary `--boundary--`
+      if (
+        indexOfBytes(bodyBytes, closeDelimBytes, cursor) === cursor
+      ) {
+        segments.push(bodyBytes.subarray(cursor));
+        break;
+      }
+
+      // Copy opening `--boundary` + newline
+      let partStart = cursor + delimBytes.byteLength;
+      if (bodyBytes[partStart] === 0x0d && bodyBytes[partStart + 1] === 0x0a) {
+        partStart += 2;
+      } else if (bodyBytes[partStart] === 0x0a) {
+        partStart += 1;
+      } else {
+        segments.push(bodyBytes.subarray(cursor));
+        break;
+      }
+      segments.push(bodyBytes.subarray(cursor, partStart));
+
+      const nextDelim = indexOfBytes(bodyBytes, delimBytes, partStart);
+      if (nextDelim === -1) {
+        segments.push(bodyBytes.subarray(partStart));
+        break;
+      }
+
+      // Preserve trailing CRLF/LF belonging to the next boundary delimiter
+      let partEnd = nextDelim;
+      if (
+        partEnd >= 2 &&
+        bodyBytes[partEnd - 2] === 0x0d &&
+        bodyBytes[partEnd - 1] === 0x0a
+      ) {
+        partEnd -= 2;
+      } else if (partEnd >= 1 && bodyBytes[partEnd - 1] === 0x0a) {
+        partEnd -= 1;
+      }
+
+      const partBytes = bodyBytes.subarray(partStart, partEnd);
+      const trailingDelimNewline = bodyBytes.subarray(partEnd, nextDelim);
+
+      const partSplit = splitRawEmailBytes(partBytes);
+      const partCt = (
+        partSplit.separator
+          ? getHeaderValue(partSplit.headerBytes, "content-type") || "text/plain"
+          : ""
+      ).toLowerCase();
+
+      let updatedPart = partBytes;
+      if (
+        partCt.startsWith("multipart/alternative") ||
+        partCt.startsWith("multipart/related")
+      ) {
+        updatedPart = walkAndInjectBanner(partBytes, banners, depth + 1);
+      } else if (partCt.startsWith("text/plain") && !injectedPlain) {
+        const res = injectBannerIntoLeafPart(partBytes, banners);
+        updatedPart = res.bytes;
+        injectedPlain = res.injected;
+      } else if (partCt.startsWith("text/html") && !injectedHtml) {
+        const res = injectBannerIntoLeafPart(partBytes, banners);
+        updatedPart = res.bytes;
+        injectedHtml = res.injected;
+      }
+
+      segments.push(updatedPart, trailingDelimNewline);
+      cursor = nextDelim;
+    }
+
+    return concatBytes(headerBytes, encoder.encode(separator), ...segments);
+  }
+
+  return injectBannerIntoLeafPart(entityBytes, banners).bytes;
 }
 
 const BEGIN_PGP_MESSAGE_BYTES = encoder.encode("-----BEGIN PGP MESSAGE-----");
@@ -346,7 +706,6 @@ export function extractInlinePgpMessage(bodyBytes: Uint8Array): string | null {
 
 /**
  * Binary-safe extractor for RFC 3156 `multipart/signed; protocol="application/pgp-signature"`.
- * Returns Part 1's exact raw bytes (for detached signature verification) and Part 2's armored signature.
  */
 export function extractMultipartSignedParts(
   contentType: string,
@@ -432,18 +791,11 @@ export function buildRelayFromHeader(
   originalFrom: string,
   relayAddress: string,
 ): string {
-  const clean = sanitizeHeaderValue(originalFrom);
-  const displayMatch = clean.match(/^"?([^"<]+?)"?\s*<[^>]+>/);
-  const label = displayMatch
-    ? `${displayMatch[1].trim()} (via PGP Relay)`
-    : `${clean.replace(/[<>"]/g, "")} (via PGP Relay)`;
-  const escapedLabel = label.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  return `"${escapedLabel}" <${relayAddress}>`;
+  return buildRewrittenSenderHeader(originalFrom, relayAddress, "(via PGP Relay)");
 }
 
 /**
- * Builds an RFC 3156 `multipart/signed; protocol="application/pgp-signature"` MIME entity
- * (binary-safe: embeds `signedEntityBytes` verbatim without UTF-8 re-encoding).
+ * Builds an RFC 3156 `multipart/signed; protocol="application/pgp-signature"` MIME entity.
  */
 export function buildMultipartSignedEntityBytes(params: {
   signedEntityBytes: Uint8Array;
@@ -483,8 +835,7 @@ export function buildMultipartSignedEntityBytes(params: {
 }
 
 /**
- * Wraps an already-constructed MIME entity (headers + body) with top-level RFC 5322
- * envelope headers (used for signed-only outbound mail and decrypted plaintext inbound mail).
+ * Wraps an already-constructed MIME entity (headers + body) with top-level RFC 5322 headers.
  */
 export function wrapEntityWithRfc5322Headers(params: {
   fromHeader: string;
@@ -611,7 +962,7 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 /**
- * Encodes a Uint8Array to standard Base64 chunk-safely (no stack overflow on large payloads).
+ * Encodes a Uint8Array to standard Base64 chunk-safely.
  */
 export function bytesToBase64(bytes: Uint8Array): string {
   let binaryStr = "";
@@ -622,9 +973,6 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binaryStr);
 }
 
-/**
- * Wraps Base64 string at 76 characters per line per RFC 2045.
- */
 function wrapBase6476(b64: string): string {
   const clean = b64.replace(/\s+/g, "");
   const lines: string[] = [];
@@ -635,8 +983,7 @@ function wrapBase6476(b64: string): string {
 }
 
 /**
- * Builds a structured MIME entity (text, html, and/or attachments) as a Uint8Array
- * for outbound POST /send requests.
+ * Builds a structured MIME entity (text, html, and/or attachments) as a Uint8Array.
  */
 export function buildStructuredMimeEntityBytes(params: {
   text?: string;
@@ -717,4 +1064,691 @@ export function buildStructuredMimeEntityBytes(params: {
 
   parts.push(`--${mixedBoundary}--`, "");
   return encoder.encode(parts.join("\r\n"));
+}
+
+/**
+ * Extracts a bare email address from a first-line `To:` directive value
+ * (e.g. `alice@example.com` or `Alice Smith <alice@example.com>`).
+ */
+function extractEmailFromDirectiveValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  const angleMatch = trimmed.match(/<([^<>\s]+@[^<>\s]+)>/);
+  const candidate = (angleMatch ? angleMatch[1] : trimmed).trim();
+  if (/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(candidate)) {
+    return candidate.toLowerCase();
+  }
+  return null;
+}
+
+function stripFirstLineToFromPlainText(text: string): {
+  targetTo: string;
+  cleanedText: string;
+} | null {
+  // Match optional leading blank lines followed by `To: <address>` on the first content line
+  const match = text.match(/^(?:[ \t]*\r?\n)*[ \t]*to[ \t]*:[ \t]*([^\r\n]+)(?:\r?\n|$)/i);
+  if (!match) return null;
+  const targetTo = extractEmailFromDirectiveValue(match[1]);
+  if (!targetTo) return null;
+
+  let rest = text.slice(match[0].length);
+  // Strip one immediately following blank separator line if present
+  rest = rest.replace(/^[ \t]*\r?\n/, "");
+  return { targetTo, cleanedText: rest };
+}
+
+function stripFirstLineToFromHtml(html: string, expectedEmail?: string): {
+  targetTo: string;
+  cleanedHtml: string;
+} | null {
+  // Handle Apple Mail / iOS Mail HTML formats:
+  //   <div>To: <a href="mailto:alice@example.com">alice@example.com</a></div>
+  //   <p>To: alice@example.com</p>
+  //   To: alice@example.com<br>
+  const patterns = [
+    /<(div|p)[^>]*>\s*to\s*:\s*(?:<a\b[^>]*>)?([^<]+)(?:<\/a>)?\s*(?:<br\s*\/?>)?\s*<\/\1>\s*(?:<(div|p)[^>]*>\s*(?:<br\s*\/?>|&nbsp;|\s)*<\/\3>\s*)?/i,
+    /to\s*:\s*(?:<a\b[^>]*>)?([^<\r\n]+)(?:<\/a>)?\s*(?:<br\s*\/?>\s*){1,2}/i,
+  ];
+
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (!m) continue;
+    const rawAddr = (m[2] ?? m[1] ?? "").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").trim();
+    const targetTo = extractEmailFromDirectiveValue(rawAddr);
+    if (!targetTo) continue;
+    if (expectedEmail && targetTo !== expectedEmail.toLowerCase()) continue;
+    const cleanedHtml = html.slice(0, m.index!) + html.slice(m.index! + m[0].length);
+    return { targetTo, cleanedHtml };
+  }
+  return null;
+}
+
+function processLeafPartForToDirective(
+  partBytes: Uint8Array,
+  expectedEmail?: string,
+): { targetTo?: string; bytes: Uint8Array; stripped: boolean } {
+  const split = splitRawEmailBytes(partBytes);
+  const hasHeaders = Boolean(split.separator);
+  const ct = (
+    hasHeaders
+      ? getHeaderValue(split.headerBytes, "content-type") || "text/plain"
+      : "text/plain"
+  ).toLowerCase();
+  const cte = (
+    hasHeaders
+      ? getHeaderValue(split.headerBytes, "content-transfer-encoding") || "7bit"
+      : "7bit"
+  )
+    .trim()
+    .toLowerCase();
+  const disp = (
+    hasHeaders
+      ? getHeaderValue(split.headerBytes, "content-disposition") || ""
+      : ""
+  ).toLowerCase();
+
+  if (disp.startsWith("attachment")) {
+    return { bytes: partBytes, stripped: false };
+  }
+  const isPlain = ct.startsWith("text/plain");
+  const isHtml = ct.startsWith("text/html");
+  if (!isPlain && !isHtml) {
+    return { bytes: partBytes, stripped: false };
+  }
+
+  let bodyUtf8: string;
+  let wasBase64 = false;
+  if (cte === "base64") {
+    wasBase64 = true;
+    try {
+      const decodedBytes = base64ToBytes(decoder.decode(split.bodyBytes));
+      bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(decodedBytes);
+    } catch {
+      return { bytes: partBytes, stripped: false };
+    }
+  } else if (cte === "7bit" || cte === "8bit" || cte === "binary" || cte === "quoted-printable") {
+    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
+  } else {
+    return { bytes: partBytes, stripped: false };
+  }
+
+  let targetTo: string | undefined;
+  let updatedText: string | undefined;
+
+  if (isPlain) {
+    const res = stripFirstLineToFromPlainText(bodyUtf8);
+    if (!res) return { bytes: partBytes, stripped: false };
+    if (expectedEmail && res.targetTo !== expectedEmail.toLowerCase()) {
+      return { bytes: partBytes, stripped: false };
+    }
+    targetTo = res.targetTo;
+    updatedText = res.cleanedText;
+  } else if (isHtml) {
+    const res = stripFirstLineToFromHtml(bodyUtf8, expectedEmail);
+    if (!res) return { bytes: partBytes, stripped: false };
+    targetTo = res.targetTo;
+    updatedText = res.cleanedHtml;
+  }
+
+  if (!targetTo || updatedText === undefined) {
+    return { bytes: partBytes, stripped: false };
+  }
+
+  const newBodyBytes = wasBase64
+    ? encoder.encode(wrapBase64Lines(bytesToBase64(encoder.encode(updatedText))))
+    : encoder.encode(updatedText);
+
+  if (!hasHeaders) {
+    return { targetTo, bytes: newBodyBytes, stripped: true };
+  }
+  return {
+    targetTo,
+    bytes: concatBytes(split.headerBytes, encoder.encode(split.separator), newBodyBytes),
+    stripped: true,
+  };
+}
+
+/**
+ * Binary-safe extractor and stripper for first-line `To: recipient@domain` directives
+ * used with `send@pgp.example.com` (and `out@`).
+ * Strips the directive cleanly from both `text/plain` and `text/html` parts while leaving
+ * binary/8bit attachments completely untouched.
+ */
+export function extractAndStripFirstLineToDirective(
+  entityBytes: Uint8Array,
+  depth = 0,
+): { targetTo: string; cleanedEntityBytes: Uint8Array } | null {
+  if (depth > 4) return null;
+  const split = splitRawEmailBytes(entityBytes);
+  if (!split.separator) {
+    const leaf = processLeafPartForToDirective(entityBytes);
+    return leaf.targetTo
+      ? { targetTo: leaf.targetTo, cleanedEntityBytes: leaf.bytes }
+      : null;
+  }
+
+  const ct = getHeaderValue(split.headerBytes, "content-type") || "text/plain";
+  const ctLower = ct.toLowerCase();
+
+  if (ctLower.startsWith("multipart/")) {
+    const boundary = extractMimeBoundary(ct);
+    if (!boundary) return null;
+
+    const { bodyBytes } = split;
+    const delim = encoder.encode(`--${boundary}`);
+    const firstDelim = indexOfBytes(bodyBytes, delim, 0);
+    if (firstDelim === -1) return null;
+
+    // Pass 1: locate parts, extract targetTo from text/plain (or text/html), and strip both
+    const rawSegments: Array<{
+      prefix?: Uint8Array;
+      partBytes?: Uint8Array;
+      trailing?: Uint8Array;
+      partCt?: string;
+    }> = [];
+    rawSegments.push({ prefix: bodyBytes.subarray(0, firstDelim) });
+
+    let cursor = firstDelim;
+    while (cursor < bodyBytes.byteLength) {
+      let lineEnd = cursor + delim.byteLength;
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x2d &&
+        bodyBytes[lineEnd + 1] === 0x2d
+      ) {
+        rawSegments.push({ prefix: bodyBytes.subarray(cursor) });
+        break;
+      }
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x0d &&
+        bodyBytes[lineEnd + 1] === 0x0a
+      ) {
+        lineEnd += 2;
+      } else if (
+        lineEnd < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x0a
+      ) {
+        lineEnd += 1;
+      }
+      rawSegments.push({ prefix: bodyBytes.subarray(cursor, lineEnd) });
+
+      const partStart = lineEnd;
+      const nextDelim = indexOfBytes(bodyBytes, delim, partStart);
+      if (nextDelim === -1) {
+        rawSegments.push({ prefix: bodyBytes.subarray(partStart) });
+        break;
+      }
+
+      let partEnd = nextDelim;
+      if (
+        partEnd >= 2 &&
+        bodyBytes[partEnd - 2] === 0x0d &&
+        bodyBytes[partEnd - 1] === 0x0a
+      ) {
+        partEnd -= 2;
+      } else if (partEnd >= 1 && bodyBytes[partEnd - 1] === 0x0a) {
+        partEnd -= 1;
+      }
+
+      const partBytes = bodyBytes.subarray(partStart, partEnd);
+      const trailing = bodyBytes.subarray(partEnd, nextDelim);
+      const partSplit = splitRawEmailBytes(partBytes);
+      const partCt = (
+        partSplit.separator
+          ? getHeaderValue(partSplit.headerBytes, "content-type") || "text/plain"
+          : ""
+      ).toLowerCase();
+
+      rawSegments.push({ partBytes, trailing, partCt });
+      cursor = nextDelim;
+    }
+
+    let foundTarget: string | null = null;
+    const outChunks: Uint8Array[] = [];
+
+    for (const seg of rawSegments) {
+      if (seg.prefix) {
+        outChunks.push(seg.prefix);
+        continue;
+      }
+      if (!seg.partBytes) continue;
+      let updated = seg.partBytes;
+      const pCt = seg.partCt || "";
+      if (
+        pCt.startsWith("multipart/alternative") ||
+        pCt.startsWith("multipart/related")
+      ) {
+        const nested = extractAndStripFirstLineToDirective(seg.partBytes, depth + 1);
+        if (nested) {
+          foundTarget = foundTarget ?? nested.targetTo;
+          updated = nested.cleanedEntityBytes;
+        }
+      } else if (pCt.startsWith("text/plain") || pCt.startsWith("text/html")) {
+        const res = processLeafPartForToDirective(
+          seg.partBytes,
+          foundTarget ?? undefined,
+        );
+        if (res.stripped && res.targetTo) {
+          foundTarget = foundTarget ?? res.targetTo;
+          updated = res.bytes;
+        }
+      }
+      outChunks.push(updated);
+      if (seg.trailing) outChunks.push(seg.trailing);
+    }
+
+    if (!foundTarget) return null;
+    return {
+      targetTo: foundTarget,
+      cleanedEntityBytes: concatBytes(
+        split.headerBytes,
+        encoder.encode(split.separator),
+        ...outChunks,
+      ),
+    };
+  }
+
+  const leaf = processLeafPartForToDirective(entityBytes);
+  return leaf.targetTo
+    ? { targetTo: leaf.targetTo, cleanedEntityBytes: leaf.bytes }
+    : null;
+}
+
+export interface ComposeDirectivesResult {
+  to: string[];
+  cc: string[];
+  protocol?: "pgp" | "smime" | "auto";
+  cleanedEntityBytes: Uint8Array;
+}
+
+function parseDirectiveAddressList(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[,;]/)) {
+    const email = extractEmailFromDirectiveValue(part);
+    if (email && !seen.has(email)) {
+      seen.add(email);
+      out.push(email);
+    }
+  }
+  return out;
+}
+
+function stripComposeDirectivesFromPlainText(text: string): {
+  to: string[];
+  cc: string[];
+  protocol?: "pgp" | "smime" | "auto";
+  cleanedText: string;
+} | null {
+  const lines = text.split(/\r?\n/);
+  let idx = 0;
+  // Skip leading blank lines
+  while (idx < lines.length && lines[idx].trim() === "") {
+    idx++;
+  }
+
+  const to: string[] = [];
+  const cc: string[] = [];
+  let protocol: "pgp" | "smime" | "auto" | undefined;
+  let matchedAny = false;
+
+  while (idx < lines.length) {
+    const line = lines[idx];
+    const m = line.match(/^[ \t]*(to|cc|protocol)[ \t]*:[ \t]*(.+)$/i);
+    if (!m) break;
+    const key = m[1].toLowerCase();
+    const val = m[2].trim();
+
+    if (key === "to") {
+      const addrs = parseDirectiveAddressList(val);
+      if (addrs.length === 0) break;
+      for (const a of addrs) if (!to.includes(a)) to.push(a);
+      matchedAny = true;
+      idx++;
+    } else if (key === "cc") {
+      const addrs = parseDirectiveAddressList(val);
+      if (addrs.length === 0) break;
+      for (const a of addrs) if (!cc.includes(a)) cc.push(a);
+      matchedAny = true;
+      idx++;
+    } else if (key === "protocol") {
+      const p = val.toLowerCase();
+      if (p === "smime" || p === "s/mime") {
+        protocol = "smime";
+        matchedAny = true;
+        idx++;
+      } else if (p === "pgp" || p === "openpgp") {
+        protocol = "pgp";
+        matchedAny = true;
+        idx++;
+      } else if (p === "auto") {
+        protocol = "auto";
+        matchedAny = true;
+        idx++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  if (!matchedAny || to.length === 0) return null;
+
+  // Strip one optional blank separator line after the directive block
+  if (idx < lines.length && lines[idx].trim() === "") {
+    idx++;
+  }
+
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  return {
+    to,
+    cc,
+    protocol,
+    cleanedText: lines.slice(idx).join(newline),
+  };
+}
+
+function stripComposeDirectivesFromHtml(html: string): {
+  to: string[];
+  cc: string[];
+  protocol?: "pgp" | "smime" | "auto";
+  cleanedHtml: string;
+} | null {
+  const to: string[] = [];
+  const cc: string[] = [];
+  let protocol: "pgp" | "smime" | "auto" | undefined;
+  let working = html;
+  let matchedAny = false;
+
+  // Iteratively strip leading <div>/<p> or <br>-delimited To:, Cc:, Protocol: directive lines
+  // (including Apple Mail's auto-linkified <a href="mailto:..."> tags)
+  const blockPattern =
+    /<(div|p)[^>]*>\s*(to|cc|protocol)\s*:\s*([\s\S]*?)\s*(?:<br\s*\/?>)?\s*<\/\1>\s*/i;
+  const inlinePattern =
+    /(to|cc|protocol)\s*:\s*([^<\r\n]*(?:<a\b[^>]*>[^<]*<\/a>[^<\r\n]*)*)(?:<br\s*\/?>\s*)/i;
+
+  for (let pass = 0; pass < 8; pass++) {
+    const bm = working.match(blockPattern);
+    const im = !bm ? working.match(inlinePattern) : null;
+    const m = bm || im;
+    if (!m) break;
+
+    const key = (bm ? m[2] : m[1]).toLowerCase();
+    const rawHtmlVal = bm ? m[3] : m[2];
+    const plainVal = rawHtmlVal
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&nbsp;/gi, " ")
+      .trim();
+
+    let valid = false;
+    if (key === "to") {
+      const addrs = parseDirectiveAddressList(plainVal);
+      if (addrs.length > 0) {
+        for (const a of addrs) if (!to.includes(a)) to.push(a);
+        valid = true;
+      }
+    } else if (key === "cc") {
+      const addrs = parseDirectiveAddressList(plainVal);
+      if (addrs.length > 0) {
+        for (const a of addrs) if (!cc.includes(a)) cc.push(a);
+        valid = true;
+      }
+    } else if (key === "protocol") {
+      const p = plainVal.toLowerCase();
+      if (p === "smime" || p === "s/mime") {
+        protocol = "smime";
+        valid = true;
+      } else if (p === "pgp" || p === "openpgp") {
+        protocol = "pgp";
+        valid = true;
+      } else if (p === "auto") {
+        protocol = "auto";
+        valid = true;
+      }
+    }
+
+    if (!valid) break;
+    matchedAny = true;
+    working = working.slice(0, m.index!) + working.slice(m.index! + m[0].length);
+  }
+
+  if (!matchedAny || to.length === 0) return null;
+
+  // Strip one trailing empty <div><br></div> or <p><br></p> separator if immediately present
+  working = working.replace(
+    /<(div|p)[^>]*>\s*(?:<br\s*\/?>|&nbsp;|\s)*<\/\1>\s*/i,
+    "",
+  );
+  return { to, cc, protocol, cleanedHtml: working };
+}
+
+function processLeafPartForComposeDirectives(
+  partBytes: Uint8Array,
+): {
+  to?: string[];
+  cc?: string[];
+  protocol?: "pgp" | "smime" | "auto";
+  bytes: Uint8Array;
+  stripped: boolean;
+} {
+  const split = splitRawEmailBytes(partBytes);
+  const hasHeaders = Boolean(split.separator);
+  const ct = (
+    hasHeaders
+      ? getHeaderValue(split.headerBytes, "content-type") || "text/plain"
+      : "text/plain"
+  ).toLowerCase();
+  const cte = (
+    hasHeaders
+      ? getHeaderValue(split.headerBytes, "content-transfer-encoding") || "7bit"
+      : "7bit"
+  )
+    .trim()
+    .toLowerCase();
+  const disp = (
+    hasHeaders
+      ? getHeaderValue(split.headerBytes, "content-disposition") || ""
+      : ""
+  ).toLowerCase();
+
+  if (disp.startsWith("attachment")) {
+    return { bytes: partBytes, stripped: false };
+  }
+  const isPlain = ct.startsWith("text/plain");
+  const isHtml = ct.startsWith("text/html");
+  if (!isPlain && !isHtml) {
+    return { bytes: partBytes, stripped: false };
+  }
+
+  let bodyUtf8: string;
+  let wasBase64 = false;
+  if (cte === "base64") {
+    wasBase64 = true;
+    try {
+      const decodedBytes = base64ToBytes(decoder.decode(split.bodyBytes));
+      bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(decodedBytes);
+    } catch {
+      return { bytes: partBytes, stripped: false };
+    }
+  } else if (
+    cte === "7bit" ||
+    cte === "8bit" ||
+    cte === "binary" ||
+    cte === "quoted-printable"
+  ) {
+    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
+  } else {
+    return { bytes: partBytes, stripped: false };
+  }
+
+  const parsed = isPlain
+    ? stripComposeDirectivesFromPlainText(bodyUtf8)
+    : stripComposeDirectivesFromHtml(bodyUtf8);
+  if (!parsed) return { bytes: partBytes, stripped: false };
+
+  const updatedText = isPlain
+    ? (parsed as { cleanedText: string }).cleanedText
+    : (parsed as { cleanedHtml: string }).cleanedHtml;
+
+  const newBodyBytes = wasBase64
+    ? encoder.encode(wrapBase64Lines(bytesToBase64(encoder.encode(updatedText))))
+    : encoder.encode(updatedText);
+
+  return {
+    to: parsed.to,
+    cc: parsed.cc,
+    protocol: parsed.protocol,
+    bytes: hasHeaders
+      ? concatBytes(split.headerBytes, encoder.encode(split.separator), newBodyBytes)
+      : newBodyBytes,
+    stripped: true,
+  };
+}
+
+/**
+ * Binary-safe extractor & stripper for multi-line compose directives on `send@pgp.example.com`:
+ *   To: alice@example.com, bob@example.org
+ *   Cc: carol@example.net
+ *   Protocol: smime | pgp | auto
+ * Strips all directive lines from both `text/plain` and Apple Mail `text/html` while leaving
+ * binary/8bit attachments byte-for-byte untouched.
+ */
+export function extractAndStripComposeDirectives(
+  entityBytes: Uint8Array,
+  depth = 0,
+): ComposeDirectivesResult | null {
+  if (depth > 4) return null;
+  const split = splitRawEmailBytes(entityBytes);
+  if (!split.separator) {
+    const leaf = processLeafPartForComposeDirectives(entityBytes);
+    return leaf.stripped && leaf.to && leaf.to.length > 0
+      ? {
+          to: leaf.to,
+          cc: leaf.cc ?? [],
+          protocol: leaf.protocol,
+          cleanedEntityBytes: leaf.bytes,
+        }
+      : null;
+  }
+
+  const ct = getHeaderValue(split.headerBytes, "content-type") || "text/plain";
+  const ctLower = ct.toLowerCase();
+
+  if (ctLower.startsWith("multipart/")) {
+    const boundary = extractMimeBoundary(ct);
+    if (!boundary) return null;
+
+    const { bodyBytes } = split;
+    const delim = encoder.encode(`--${boundary}`);
+    const firstDelim = indexOfBytes(bodyBytes, delim, 0);
+    if (firstDelim === -1) return null;
+
+    const outChunks: Uint8Array[] = [bodyBytes.subarray(0, firstDelim)];
+    let foundTo: string[] | null = null;
+    let foundCc: string[] = [];
+    let foundProtocol: "pgp" | "smime" | "auto" | undefined;
+
+    let cursor = firstDelim;
+    while (cursor < bodyBytes.byteLength) {
+      let lineEnd = cursor + delim.byteLength;
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x2d &&
+        bodyBytes[lineEnd + 1] === 0x2d
+      ) {
+        outChunks.push(bodyBytes.subarray(cursor));
+        break;
+      }
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x0d &&
+        bodyBytes[lineEnd + 1] === 0x0a
+      ) {
+        lineEnd += 2;
+      } else if (
+        lineEnd < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x0a
+      ) {
+        lineEnd += 1;
+      }
+      outChunks.push(bodyBytes.subarray(cursor, lineEnd));
+
+      const partStart = lineEnd;
+      const nextDelim = indexOfBytes(bodyBytes, delim, partStart);
+      if (nextDelim === -1) {
+        outChunks.push(bodyBytes.subarray(partStart));
+        break;
+      }
+
+      let partEnd = nextDelim;
+      if (
+        partEnd >= 2 &&
+        bodyBytes[partEnd - 2] === 0x0d &&
+        bodyBytes[partEnd - 1] === 0x0a
+      ) {
+        partEnd -= 2;
+      } else if (partEnd >= 1 && bodyBytes[partEnd - 1] === 0x0a) {
+        partEnd -= 1;
+      }
+
+      const partBytes = bodyBytes.subarray(partStart, partEnd);
+      const trailing = bodyBytes.subarray(partEnd, nextDelim);
+      const partSplit = splitRawEmailBytes(partBytes);
+      const partCt = (
+        partSplit.separator
+          ? getHeaderValue(partSplit.headerBytes, "content-type") || "text/plain"
+          : ""
+      ).toLowerCase();
+
+      let updated = partBytes;
+      if (
+        partCt.startsWith("multipart/alternative") ||
+        partCt.startsWith("multipart/related")
+      ) {
+        const nested = extractAndStripComposeDirectives(partBytes, depth + 1);
+        if (nested) {
+          foundTo = foundTo ?? nested.to;
+          if (foundCc.length === 0 && nested.cc.length > 0) foundCc = nested.cc;
+          foundProtocol = foundProtocol ?? nested.protocol;
+          updated = nested.cleanedEntityBytes;
+        }
+      } else if (partCt.startsWith("text/plain") || partCt.startsWith("text/html")) {
+        const res = processLeafPartForComposeDirectives(partBytes);
+        if (res.stripped && res.to && res.to.length > 0) {
+          foundTo = foundTo ?? res.to;
+          if (foundCc.length === 0 && res.cc && res.cc.length > 0) {
+            foundCc = res.cc;
+          }
+          foundProtocol = foundProtocol ?? res.protocol;
+          updated = res.bytes;
+        }
+      }
+
+      outChunks.push(updated, trailing);
+      cursor = nextDelim;
+    }
+
+    if (!foundTo || foundTo.length === 0) return null;
+    return {
+      to: foundTo,
+      cc: foundCc,
+      protocol: foundProtocol,
+      cleanedEntityBytes: concatBytes(
+        split.headerBytes,
+        encoder.encode(split.separator),
+        ...outChunks,
+      ),
+    };
+  }
+
+  const leaf = processLeafPartForComposeDirectives(entityBytes);
+  return leaf.stripped && leaf.to && leaf.to.length > 0
+    ? {
+        to: leaf.to,
+        cc: leaf.cc ?? [],
+        protocol: leaf.protocol,
+        cleanedEntityBytes: leaf.bytes,
+      }
+    : null;
 }
