@@ -193,8 +193,7 @@ export async function verifyInboundSignature(params: {
         verificationKeys: verificationKey,
       });
 
-      const firstSig = verificationResult.signatures[0];
-      if (!firstSig) {
+      if (verificationResult.signatures.length === 0) {
         return {
           status: "invalid",
           signerEmail: params.senderEmail,
@@ -202,25 +201,22 @@ export async function verifyInboundSignature(params: {
           detail: "No signature packet found",
         };
       }
-
-      try {
-        await firstSig.verified;
+      const sigRes = await verifyAnyOpenPgpSignature(verificationResult.signatures);
+      if (sigRes.valid) {
         return {
           status: "valid",
           fingerprint: verificationKey.getFingerprint().toUpperCase(),
           signerEmail: params.senderEmail,
           wkdMethod,
         };
-      } catch (verifyErr) {
-        return {
-          status: "invalid",
-          fingerprint: verificationKey.getFingerprint().toUpperCase(),
-          signerEmail: params.senderEmail,
-          wkdMethod,
-          detail:
-            verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
-        };
       }
+      return {
+        status: "invalid",
+        fingerprint: verificationKey.getFingerprint().toUpperCase(),
+        signerEmail: params.senderEmail,
+        wkdMethod,
+        detail: sigRes.reason || "OpenPGP signature verification failed",
+      };
     }
 
     // Inline cleartext signed message
@@ -236,8 +232,7 @@ export async function verifyInboundSignature(params: {
       verificationKeys: verificationKey,
     });
 
-    const firstSig = verificationResult.signatures[0];
-    if (!firstSig) {
+    if (verificationResult.signatures.length === 0) {
       return {
         status: "invalid",
         signerEmail: params.senderEmail,
@@ -245,25 +240,22 @@ export async function verifyInboundSignature(params: {
         detail: "No inline signature packet found",
       };
     }
-
-    try {
-      await firstSig.verified;
+    const sigRes = await verifyAnyOpenPgpSignature(verificationResult.signatures);
+    if (sigRes.valid) {
       return {
         status: "valid",
         fingerprint: verificationKey.getFingerprint().toUpperCase(),
         signerEmail: params.senderEmail,
         wkdMethod,
       };
-    } catch (verifyErr) {
-      return {
-        status: "invalid",
-        fingerprint: verificationKey.getFingerprint().toUpperCase(),
-        signerEmail: params.senderEmail,
-        wkdMethod,
-        detail:
-          verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
-      };
     }
+    return {
+      status: "invalid",
+      fingerprint: verificationKey.getFingerprint().toUpperCase(),
+      signerEmail: params.senderEmail,
+      wkdMethod,
+      detail: sigRes.reason || "Inline OpenPGP signature verification failed",
+    };
   } catch (err) {
     return {
       status: "error",

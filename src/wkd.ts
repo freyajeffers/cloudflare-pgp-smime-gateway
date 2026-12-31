@@ -199,6 +199,16 @@ export async function cacheAutocryptKeyFromHeaders(
     return false;
   }
 
+  // Reject expired, revoked, or signing-only keys before writing to autocrypt cache
+  const usableKeyBytes = await validateOpenPgpKeyBytes(
+    parsed.publicKeyBytes,
+    undefined,
+    true,
+  );
+  if (!usableKeyBytes) {
+    return false;
+  }
+
   // TOFU guard: do not silently replace an existing still-valid Autocrypt key with a different fingerprint
   if (!allowTofuOverwrite) {
     try {
@@ -316,6 +326,51 @@ async function fetchWithTimeout(
 }
 
 /**
+ * Bounded HTTPS-only redirect follower (max 2 hops) preventing protocol downgrade
+ * or cross-scheme SSRF while preserving legitimate 301/302 WKD/keyserver redirects.
+ */
+async function fetchWithHttpsRedirects(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  maxRedirects = 2,
+): Promise<Response> {
+  let currentUrl = url;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetchWithTimeout(
+      fetchFn,
+      currentUrl,
+      { ...init, redirect: "manual" },
+      timeoutMs,
+    );
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc || hop === maxRedirects) {
+        return res;
+      }
+      const nextUrl = new URL(loc, currentUrl);
+      if (nextUrl.protocol !== "https:") {
+        throw new Error(`Refusing non-HTTPS redirect to ${nextUrl.protocol}`);
+      }
+      currentUrl = nextUrl.toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("Exceeded redirect limit");
+}
+
+type SourceLookupOutcome =
+  | { status: "found"; method: KeyDiscoveryMethod; url?: string; publicKeyBytes: Uint8Array }
+  | { status: "not_found" }
+  | { status: "transient_error" };
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+/**
  * Parses Cloudflare DoH JSON OPENPGPKEY (TYPE61) RDATA:
  *   - RFC 3597 generic format: `\# <byteLen> <hex bytes...>`
  *   - Or raw base64 string (some DoH resolvers)
@@ -337,13 +392,14 @@ async function lookupViaDane(
   fetchFn: typeof fetch,
   timeoutMs: number,
   requireDnssec: boolean,
-): Promise<{ publicKeyBytes: Uint8Array; url: string } | null> {
+  checkUsability: boolean,
+): Promise<SourceLookupOutcome> {
   const ownerName = await computeDaneOpenPgpKeyName(email);
-  if (!ownerName) return null;
+  if (!ownerName) return { status: "not_found" };
 
   const url = `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(ownerName)}&type=OPENPGPKEY`;
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchWithHttpsRedirects(
       fetchFn,
       url,
       {
@@ -352,7 +408,11 @@ async function lookupViaDane(
       },
       timeoutMs,
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return isTransientHttpStatus(res.status)
+        ? { status: "transient_error" }
+        : { status: "not_found" };
+    }
 
     const json = (await res.json()) as {
       Status?: number;
@@ -360,22 +420,23 @@ async function lookupViaDane(
       Answer?: Array<{ type?: number; data?: string }>;
     };
 
-    if (json.Status !== 0 || !Array.isArray(json.Answer)) return null;
-    if (requireDnssec && json.AD !== true) return null;
+    if (json.Status === 2) return { status: "transient_error" };
+    if (json.Status !== 0 || !Array.isArray(json.Answer)) return { status: "not_found" };
+    if (requireDnssec && json.AD !== true) return { status: "not_found" };
 
     for (const answer of json.Answer) {
       if (answer.type !== 61 || !answer.data) continue;
       const decoded = parseDaneOpenPgpKeyRdata(answer.data);
       if (!decoded) continue;
-      const validated = await validateOpenPgpKeyBytes(decoded);
+      const validated = await validateOpenPgpKeyBytes(decoded, undefined, checkUsability);
       if (validated) {
-        return { publicKeyBytes: validated, url };
+        return { status: "found", method: "dane", publicKeyBytes: validated, url };
       }
     }
   } catch {
-    return null;
+    return { status: "transient_error" };
   }
-  return null;
+  return { status: "not_found" };
 }
 
 /**
@@ -385,27 +446,33 @@ async function lookupViaKeysOpenPgpOrg(
   email: string,
   fetchFn: typeof fetch,
   timeoutMs: number,
-): Promise<{ publicKeyBytes: Uint8Array; url: string } | null> {
+  checkUsability: boolean,
+): Promise<SourceLookupOutcome> {
   const url = `https://keys.openpgp.org/vks/v1/by-email/${encodeURIComponent(email)}`;
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchWithHttpsRedirects(
       fetchFn,
       url,
       {
         method: "GET",
-        redirect: "follow",
         headers: { Accept: "application/pgp-keys, application/octet-stream, text/plain" },
       },
       timeoutMs,
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return isTransientHttpStatus(res.status)
+        ? { status: "transient_error" }
+        : { status: "not_found" };
+    }
     const rawBytes = new Uint8Array(await res.arrayBuffer());
-    const validated = await validateOpenPgpKeyBytes(rawBytes);
-    if (validated) return { publicKeyBytes: validated, url };
+    const validated = await validateOpenPgpKeyBytes(rawBytes, undefined, checkUsability);
+    if (validated) {
+      return { status: "found", method: "keys_openpgp_org", publicKeyBytes: validated, url };
+    }
   } catch {
-    return null;
+    return { status: "transient_error" };
   }
-  return null;
+  return { status: "not_found" };
 }
 
 /**
@@ -415,30 +482,38 @@ async function lookupViaMailvelope(
   email: string,
   fetchFn: typeof fetch,
   timeoutMs: number,
-): Promise<{ publicKeyBytes: Uint8Array; url: string } | null> {
+  checkUsability: boolean,
+): Promise<SourceLookupOutcome> {
   const url = `https://keys.mailvelope.com/api/v1/key?email=${encodeURIComponent(email)}`;
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchWithHttpsRedirects(
       fetchFn,
       url,
       {
         method: "GET",
-        redirect: "follow",
         headers: { Accept: "application/json" },
       },
       timeoutMs,
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return isTransientHttpStatus(res.status)
+        ? { status: "transient_error" }
+        : { status: "not_found" };
+    }
     const json = (await res.json()) as { publicKeyArmored?: string };
-    if (!json.publicKeyArmored) return null;
+    if (!json.publicKeyArmored) return { status: "not_found" };
     const validated = await validateOpenPgpKeyBytes(
       new TextEncoder().encode(json.publicKeyArmored),
+      undefined,
+      checkUsability,
     );
-    if (validated) return { publicKeyBytes: validated, url };
+    if (validated) {
+      return { status: "found", method: "mailvelope", publicKeyBytes: validated, url };
+    }
   } catch {
-    return null;
+    return { status: "transient_error" };
   }
-  return null;
+  return { status: "not_found" };
 }
 
 /**
@@ -446,34 +521,42 @@ async function lookupViaMailvelope(
  */
 async function lookupViaHkp(
   baseUrl: string,
+  method: "proton_hkp" | "ubuntu_hkp",
   email: string,
   fetchFn: typeof fetch,
   timeoutMs: number,
   requireUidMatch: boolean,
-): Promise<{ publicKeyBytes: Uint8Array; url: string } | null> {
+  checkUsability: boolean,
+): Promise<SourceLookupOutcome> {
   const url = `${baseUrl}?op=get&options=mr&search=${encodeURIComponent(email)}`;
   try {
-    const res = await fetchWithTimeout(
+    const res = await fetchWithHttpsRedirects(
       fetchFn,
       url,
       {
         method: "GET",
-        redirect: "follow",
         headers: { Accept: "application/pgp-keys, text/plain" },
       },
       timeoutMs,
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return isTransientHttpStatus(res.status)
+        ? { status: "transient_error" }
+        : { status: "not_found" };
+    }
     const rawBytes = new Uint8Array(await res.arrayBuffer());
     const validated = await validateOpenPgpKeyBytes(
       rawBytes,
       requireUidMatch ? email : undefined,
+      checkUsability,
     );
-    if (validated) return { publicKeyBytes: validated, url };
+    if (validated) {
+      return { status: "found", method, publicKeyBytes: validated, url };
+    }
   } catch {
-    return null;
+    return { status: "transient_error" };
   }
-  return null;
+  return { status: "not_found" };
 }
 
 export interface WkdLookupOptions {
@@ -597,25 +680,28 @@ export async function discoverPublicKeyViaWkd(
 
   const runSingleSource = async (
     source: DiscoverySource,
-  ): Promise<WkdLookupResult | null> => {
+  ): Promise<SourceLookupOutcome> => {
     if (source === "wkd") {
       const candidates: Array<{ method: "advanced" | "direct"; url: string }> = [
         { method: "advanced", url: urls.advancedUrl },
         { method: "direct", url: urls.directUrl },
       ];
+      let sawTransient = false;
       for (const candidate of candidates) {
         try {
-          const response = await fetchWithTimeout(
+          const response = await fetchWithHttpsRedirects(
             fetchFn,
             candidate.url,
             {
               method: "GET",
-              redirect: "manual",
               headers: { Accept: "application/octet-stream" },
             },
             timeoutMs,
           );
-          if (!response.ok) continue;
+          if (!response.ok) {
+            if (isTransientHttpStatus(response.status)) sawTransient = true;
+            continue;
+          }
           const rawBytes = new Uint8Array(await response.arrayBuffer());
           const validated = await validateOpenPgpKeyBytes(
             rawBytes,
@@ -630,116 +716,53 @@ export async function discoverPublicKeyViaWkd(
             publicKeyBytes: validated,
           };
         } catch {
+          sawTransient = true;
           continue;
         }
       }
-      return null;
+      return sawTransient ? { status: "transient_error" } : { status: "not_found" };
     }
     if (source === "dane") {
-      const found = await lookupViaDane(
+      return lookupViaDane(
         normalizedEmail,
         fetchFn,
         timeoutMs,
         requireDnssec,
+        checkUsability,
       );
-      if (found) {
-        const validated = checkUsability
-          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
-          : found.publicKeyBytes;
-        if (validated) {
-          return {
-            status: "found",
-            method: "dane",
-            url: found.url,
-            publicKeyBytes: validated,
-          };
-        }
-      }
-      return null;
     }
     if (source === "keys_openpgp_org") {
-      const found = await lookupViaKeysOpenPgpOrg(
+      return lookupViaKeysOpenPgpOrg(
         normalizedEmail,
         fetchFn,
         timeoutMs,
+        checkUsability,
       );
-      if (found) {
-        const validated = checkUsability
-          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
-          : found.publicKeyBytes;
-        if (validated) {
-          return {
-            status: "found",
-            method: "keys_openpgp_org",
-            url: found.url,
-            publicKeyBytes: validated,
-          };
-        }
-      }
-      return null;
     }
     if (source === "mailvelope") {
-      const found = await lookupViaMailvelope(normalizedEmail, fetchFn, timeoutMs);
-      if (found) {
-        const validated = checkUsability
-          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
-          : found.publicKeyBytes;
-        if (validated) {
-          return {
-            status: "found",
-            method: "mailvelope",
-            url: found.url,
-            publicKeyBytes: validated,
-          };
-        }
-      }
-      return null;
+      return lookupViaMailvelope(normalizedEmail, fetchFn, timeoutMs, checkUsability);
     }
     if (source === "proton_hkp") {
-      const found = await lookupViaHkp(
+      return lookupViaHkp(
         "https://mail-api.proton.me/pks/lookup",
+        "proton_hkp",
         normalizedEmail,
         fetchFn,
         timeoutMs,
         true,
+        checkUsability,
       );
-      if (found) {
-        const validated = checkUsability
-          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
-          : found.publicKeyBytes;
-        if (validated) {
-          return {
-            status: "found",
-            method: "proton_hkp",
-            url: found.url,
-            publicKeyBytes: validated,
-          };
-        }
-      }
-      return null;
     }
     if (source === "ubuntu_hkp") {
-      const found = await lookupViaHkp(
+      return lookupViaHkp(
         "https://keyserver.ubuntu.com/pks/lookup",
+        "ubuntu_hkp",
         normalizedEmail,
         fetchFn,
         timeoutMs,
         true,
+        checkUsability,
       );
-      if (found) {
-        const validated = checkUsability
-          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
-          : found.publicKeyBytes;
-        if (validated) {
-          return {
-            status: "found",
-            method: "ubuntu_hkp",
-            url: found.url,
-            publicKeyBytes: validated,
-          };
-        }
-      }
-      return null;
     }
     if (source === "autocrypt_cache" && options.kv) {
       try {
@@ -762,13 +785,15 @@ export async function discoverPublicKeyViaWkd(
           }
         }
       } catch {
-        return null;
+        return { status: "transient_error" };
       }
     }
-    return null;
+    return { status: "not_found" };
   };
 
-  // Stage 1 (Fast Tier): race authoritative sources + local autocrypt in parallel, preserving `sources` priority
+  let hadTransientError = false;
+
+  // Stage 1 (Fast Tier): race authoritative sources in parallel, preserving `sources` priority
   const fastSet = new Set<DiscoverySource>([
     "wkd",
     "dane",
@@ -782,10 +807,13 @@ export async function discoverPublicKeyViaWkd(
 
   if (fastSources.length > 0) {
     const fastResults = await Promise.all(
-      fastSources.map((s) => runSingleSource(s).catch(() => null)),
+      fastSources.map((s) =>
+        runSingleSource(s).catch((): SourceLookupOutcome => ({ status: "transient_error" })),
+      ),
     );
     for (const res of fastResults) {
-      if (res && res.status === "found" && res.publicKeyBytes) {
+      if (res.status === "transient_error") hadTransientError = true;
+      if (res.status === "found") {
         await saveToCache(res.publicKeyBytes);
         return res;
       }
@@ -799,11 +827,15 @@ export async function discoverPublicKeyViaWkd(
       ...(includeAutocrypt ? (["autocrypt_cache"] as DiscoverySource[]) : []),
     ];
     const stage2Results = await Promise.all(
-      stage2Sources.map((s) => runSingleSource(s).catch(() => null)),
+      stage2Sources.map((s) =>
+        runSingleSource(s).catch((): SourceLookupOutcome => ({ status: "transient_error" })),
+      ),
     );
     for (const res of stage2Results) {
-      if (res && res.status === "found" && res.publicKeyBytes) {
-        if (res.method !== "autocrypt_cache") {
+      if (res.status === "transient_error") hadTransientError = true;
+      if (res.status === "found") {
+        // Never promote unverified ubuntu_hkp or autocrypt_cache hits into authoritative wkd:<email> cache
+        if (res.method !== "autocrypt_cache" && res.method !== "ubuntu_hkp") {
           await saveToCache(res.publicKeyBytes);
         }
         return res;
@@ -811,8 +843,8 @@ export async function discoverPublicKeyViaWkd(
     }
   }
 
-  // Record short-TTL negative cache sentinel so repeat emails to non-PGP recipients skip live lookups
-  if (options.kv) {
+  // Record short-TTL negative cache sentinel ONLY when zero sources hit transient errors
+  if (options.kv && !hadTransientError) {
     await options.kv
       .put(missKey, "0", { expirationTtl: negTtl })
       .catch(() => {});
@@ -899,6 +931,19 @@ export async function getCachedPublicKeyInfo(
  *   `Autocrypt-Gossip: addr=<peerEmail>; keydata=<base64>`
  * Returns null if binary key exceeds 10 KiB.
  */
+function encodeFoldedBase64(bytes: Uint8Array, lineWidth = 74): string {
+  let binStr = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binStr += String.fromCharCode(bytes[i]);
+  }
+  const b64 = btoa(binStr);
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += lineWidth) {
+    lines.push(b64.slice(i, i + lineWidth));
+  }
+  return lines.join("\r\n ");
+}
+
 export function buildAutocryptGossipHeader(
   peerEmail: string,
   publicKeyBytes: Uint8Array,
@@ -906,17 +951,8 @@ export function buildAutocryptGossipHeader(
   if (publicKeyBytes.byteLength === 0 || publicKeyBytes.byteLength > 10240) {
     return null;
   }
-  let binStr = "";
-  for (let i = 0; i < publicKeyBytes.byteLength; i++) {
-    binStr += String.fromCharCode(publicKeyBytes[i]);
-  }
-  const b64 = btoa(binStr);
-  const lines: string[] = [];
-  for (let i = 0; i < b64.length; i += 74) {
-    lines.push(b64.slice(i, i + 74));
-  }
   const cleanAddr = parseEmailAddress(peerEmail)?.normalized ?? peerEmail.trim().toLowerCase();
-  return `Autocrypt-Gossip: addr=${cleanAddr}; keydata=\r\n ${lines.join("\r\n ")}`;
+  return `Autocrypt-Gossip: addr=${cleanAddr}; keydata=\r\n ${encodeFoldedBase64(publicKeyBytes)}`;
 }
 
 /**
@@ -934,17 +970,8 @@ export async function buildOutboundAutocryptHeader(
     if (info.binary.byteLength === 0 || info.binary.byteLength > 10240) {
       return null;
     }
-    let binStr = "";
-    for (let i = 0; i < info.binary.byteLength; i++) {
-      binStr += String.fromCharCode(info.binary[i]);
-    }
-    const b64 = btoa(binStr);
-    const lines: string[] = [];
-    for (let i = 0; i < b64.length; i += 74) {
-      lines.push(b64.slice(i, i + 74));
-    }
     const cleanAddr = parseEmailAddress(fromEmail)?.normalized ?? fromEmail.trim().toLowerCase();
-    return `addr=${cleanAddr}; prefer-encrypt=${preferEncrypt}; keydata=\r\n ${lines.join("\r\n ")}`;
+    return `addr=${cleanAddr}; prefer-encrypt=${preferEncrypt}; keydata=\r\n ${encodeFoldedBase64(info.binary)}`;
   } catch {
     return null;
   }
@@ -1004,8 +1031,13 @@ export async function handleWkdServerRequest(
         const mappedEmail = await env.PGP_ROUTING_KV.get(
           `wkd-hash:${requestedDomain}:${requestedHash}`,
         );
-        if (mappedEmail) {
-          routeKey = `route:${mappedEmail.toLowerCase()}`;
+        const parsedMapped = mappedEmail ? parseEmailAddress(mappedEmail) : null;
+        if (
+          parsedMapped &&
+          parsedMapped.domain === requestedDomain &&
+          (await computeWkdHash(parsedMapped.localPart)) === requestedHash
+        ) {
+          routeKey = `route:${parsedMapped.normalized}`;
         }
       }
       if (routeKey) {

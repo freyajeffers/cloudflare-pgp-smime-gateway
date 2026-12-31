@@ -324,6 +324,16 @@ async function sendSingleSmtpAttempt(
 
     // 7. Binary-safe dot-stuffed RFC 5322 payload + terminating ".\r\n"
     const stuffedPayload = dotStuffMimeBytes(payloadBytes);
+    if (stuffedPayload.byteLength > MAX_SMTP_PAYLOAD_BYTES) {
+      throw new SmtpError({
+        code: 552,
+        retryable: false,
+        stage: "DATA transfer",
+        lines: [
+          `Dot-stuffed SMTP payload (${stuffedPayload.byteLength} bytes) exceeds ${MAX_SMTP_PAYLOAD_BYTES}-byte wire limit`,
+        ],
+      });
+    }
     await withTimeout(writer.write(stuffedPayload), dataTimeoutMs, "DATA transfer");
     const acceptResp = await reader.readResponse(dataTimeoutMs, "DATA commit");
     assertSmtpCode(acceptResp, [250], "DATA commit");
@@ -340,17 +350,12 @@ async function sendSingleSmtpAttempt(
   } finally {
     reader.release();
     try {
-      await writer.abort().catch(() => {});
-    } catch {
-      // Ignore
-    }
-    try {
       writer.releaseLock();
     } catch {
       // Ignore
     }
     try {
-      await socket.close();
+      void socket.close().catch(() => {});
     } catch {
       // Ignore
     }
@@ -395,7 +400,11 @@ export async function sendRawEmailViaResendSmtp(
       return await sendSingleSmtpAttempt(params, normalizedConfig, payloadBytes);
     } catch (err) {
       lastErr = err;
-      const isRetryable = err instanceof SmtpError ? err.retryable : false;
+      const isRetryable =
+        err instanceof SmtpError
+          ? err.retryable &&
+            (err.stage !== "DATA commit" || Boolean(params.idempotencyKey))
+          : false;
 
       if (!isRetryable || attempt >= maxRetries) {
         throw err;

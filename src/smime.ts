@@ -323,14 +323,25 @@ export function certSupportsEncryption(cert: pkijs.Certificate): boolean {
   const ekuExt = cert.extensions?.find((ext) => ext.extnID === OID_EXT_KEY_USAGE);
   if (ekuExt) {
     try {
-      const ekuParsed = ekuExt.parsedValue as pkijs.ExtKeyUsage | undefined;
-      const keyPurposes = ekuParsed?.keyPurposes;
-      if (Array.isArray(keyPurposes) && keyPurposes.length > 0) {
-        const allowsEmail =
-          keyPurposes.includes(OID_EKU_EMAIL_PROTECTION) ||
-          keyPurposes.includes(OID_EKU_ANY);
-        if (!allowsEmail) return false;
+      let keyPurposes: string[] | undefined = (
+        ekuExt.parsedValue as pkijs.ExtKeyUsage | undefined
+      )?.keyPurposes;
+      if (!Array.isArray(keyPurposes) && ekuExt.extnValue) {
+        const decodedEku = asn1js.fromBER(
+          toArrayBuffer(new Uint8Array(ekuExt.extnValue.valueBlock.valueHexView)),
+        );
+        if (decodedEku.offset !== -1) {
+          const parsedEku = new pkijs.ExtKeyUsage({ schema: decodedEku.result });
+          keyPurposes = parsedEku.keyPurposes;
+        }
       }
+      if (!Array.isArray(keyPurposes) || keyPurposes.length === 0) {
+        return false;
+      }
+      const allowsEmail =
+        keyPurposes.includes(OID_EKU_EMAIL_PROTECTION) ||
+        keyPurposes.includes(OID_EKU_ANY);
+      if (!allowsEmail) return false;
     } catch {
       return false;
     }
@@ -344,10 +355,8 @@ export function certSupportsEncryption(cert: pkijs.Certificate): boolean {
     if (kuExt.parsedValue instanceof asn1js.BitString) {
       bitStr = kuExt.parsedValue;
     } else if (kuExt.extnValue) {
-      const rawOctets = kuExt.extnValue.valueBlock.valueHexView;
-      const decoded = asn1js.fromBER(
-        rawOctets.buffer.slice(rawOctets.byteOffset, rawOctets.byteOffset + rawOctets.byteLength),
-      );
+      const rawOctets = new Uint8Array(kuExt.extnValue.valueBlock.valueHexView);
+      const decoded = asn1js.fromBER(toArrayBuffer(rawOctets));
       if (decoded.offset !== -1 && decoded.result instanceof asn1js.BitString) {
         bitStr = decoded.result;
       }
@@ -370,15 +379,14 @@ export function certSupportsEncryption(cert: pkijs.Certificate): boolean {
 }
 
 export function certToDer(cert: pkijs.Certificate): Uint8Array {
-  return new Uint8Array(cert.toSchema().toBER(false));
+  return new Uint8Array(cert.toSchema().toBER());
 }
 
-let cachedSmimeIdentity: {
-  certPem: string;
-  keyPem?: string;
-  certs: pkijs.Certificate[];
-  pkcs8?: ArrayBuffer;
-} | null = null;
+const MAX_CACHED_SMIME_IDENTITIES = 8;
+const cachedSmimeIdentities = new Map<
+  string,
+  { certs: pkijs.Certificate[]; pkcs8?: ArrayBuffer }
+>();
 
 let cachedTrustedCaEntry: {
   pem: string;
@@ -386,26 +394,26 @@ let cachedTrustedCaEntry: {
 } | null = null;
 
 /**
- * Isolate-level memoized parser for static SMIME_CERT_PEM + SMIME_PRIVATE_KEY_PEM secrets.
+ * Isolate-level bounded memoized parser for static & per-user household SMIME_CERT_PEM + SMIME_PRIVATE_KEY_PEM secrets.
  */
 export function getCachedSmimeIdentity(
   certPem: string,
   keyPem?: string,
 ): { certs: pkijs.Certificate[]; pkcs8?: ArrayBuffer } {
-  if (
-    cachedSmimeIdentity &&
-    cachedSmimeIdentity.certPem === certPem &&
-    cachedSmimeIdentity.keyPem === keyPem
-  ) {
-    return {
-      certs: cachedSmimeIdentity.certs,
-      pkcs8: cachedSmimeIdentity.pkcs8,
-    };
+  const cacheKey = `${certPem}\u0000${keyPem ?? ""}`;
+  const hit = cachedSmimeIdentities.get(cacheKey);
+  if (hit) {
+    return hit;
   }
   const certs = parsePemCertificates(certPem);
   const pkcs8 = keyPem ? parsePkcs8PrivateKeyPem(keyPem) : undefined;
-  cachedSmimeIdentity = { certPem, keyPem, certs, pkcs8 };
-  return { certs, pkcs8 };
+  const entry = { certs, pkcs8 };
+  if (cachedSmimeIdentities.size >= MAX_CACHED_SMIME_IDENTITIES) {
+    const oldestKey = cachedSmimeIdentities.keys().next().value;
+    if (oldestKey !== undefined) cachedSmimeIdentities.delete(oldestKey);
+  }
+  cachedSmimeIdentities.set(cacheKey, entry);
+  return entry;
 }
 
 /**
@@ -523,7 +531,7 @@ export async function discoverSmimeCertificate(
         if (!isCertificateCurrentlyValid(cert)) continue;
         if (!certSupportsEncryption(cert)) continue;
         const certEmails = extractCertificateEmails(cert);
-        if (certEmails.length > 0 && !certEmails.includes(parsed.normalized)) {
+        if (certEmails.length === 0 || !certEmails.includes(parsed.normalized)) {
           continue;
         }
         if (options.kv) {
@@ -692,6 +700,11 @@ export async function encryptSmimeEnveloped(params: {
   }
 
   // Enforce AES-256-CBC for RFC 5652 EnvelopedData (AES-GCM requires AuthEnvelopedData OID 1.2.840.113549.1.9.16.1.23)
+  if (params.cipher && params.cipher !== "AES-CBC") {
+    throw new Error(
+      `Unsupported S/MIME EnvelopedData cipher "${params.cipher}": only AES-CBC is supported in RFC 5652 EnvelopedData`,
+    );
+  }
   const cipherName = "AES-CBC";
   await enveloped.encrypt(
     { name: cipherName, length: 256 } as AesKeyGenParams,
@@ -873,30 +886,65 @@ async function verifyCmsSignedData(params: {
       params.trustedCaCerts && params.trustedCaCerts.length > 0,
     );
 
-    const runVerify = async (dataBuf?: ArrayBuffer) =>
+    const normalizedSender =
+      parseEmailAddress(params.senderEmail)?.normalized ??
+      params.senderEmail.toLowerCase();
+
+    const runVerifyForSigner = async (signerIdx: number, dataBuf?: ArrayBuffer) =>
       signedData.verify({
-        signer: 0,
+        signer: signerIdx,
         ...(dataBuf ? { data: dataBuf } : {}),
         trustedCerts: params.trustedCaCerts ?? [],
         checkChain,
         extendedMode: true,
       });
 
-    let verifyRes: Awaited<ReturnType<typeof runVerify>>;
-    if (params.detachedDataBytes) {
+    const signerCount = Math.max(1, signedData.signerInfos?.length ?? 1);
+    let verifyRes: Awaited<ReturnType<typeof runVerifyForSigner>> | null = null;
+    for (let signerIdx = 0; signerIdx < signerCount; signerIdx++) {
+      let candidateRes: Awaited<ReturnType<typeof runVerifyForSigner>>;
       try {
-        verifyRes = await runVerify(toArrayBuffer(params.detachedDataBytes));
-        if (!verifyRes.signatureVerified) {
-          // Retry with canonical CRLF per RFC 8551 Section 3.1.2
-          const crlf = canonicalizeCrlfBytes(params.detachedDataBytes);
-          verifyRes = await runVerify(toArrayBuffer(crlf));
+        if (params.detachedDataBytes) {
+          try {
+            candidateRes = await runVerifyForSigner(
+              signerIdx,
+              toArrayBuffer(params.detachedDataBytes),
+            );
+            if (!candidateRes.signatureVerified) {
+              const crlf = canonicalizeCrlfBytes(params.detachedDataBytes);
+              candidateRes = await runVerifyForSigner(signerIdx, toArrayBuffer(crlf));
+            }
+          } catch {
+            const crlf = canonicalizeCrlfBytes(params.detachedDataBytes);
+            candidateRes = await runVerifyForSigner(signerIdx, toArrayBuffer(crlf));
+          }
+        } else {
+          candidateRes = await runVerifyForSigner(signerIdx, undefined);
         }
       } catch {
-        const crlf = canonicalizeCrlfBytes(params.detachedDataBytes);
-        verifyRes = await runVerify(toArrayBuffer(crlf));
+        continue;
       }
-    } else {
-      verifyRes = await runVerify(undefined);
+      if (!verifyRes) verifyRes = candidateRes;
+      if (candidateRes.signatureVerified) {
+        const candCert = candidateRes.signerCertificate;
+        const candEmails = candCert ? extractCertificateEmails(candCert) : [];
+        if (candEmails.includes(normalizedSender)) {
+          verifyRes = candidateRes;
+          break;
+        }
+        verifyRes = candidateRes;
+      }
+    }
+
+    if (!verifyRes) {
+      return {
+        verification: {
+          status: "invalid",
+          signerEmail: params.senderEmail,
+          wkdMethod: "smime_cms",
+          detail: "No verifiable CMS SignerInfo found",
+        },
+      };
     }
 
     const signerCert = verifyRes.signerCertificate;
@@ -904,9 +952,6 @@ async function verifyCmsSignedData(params: {
       ? await getCertificateThumbprintSha256(signerCert)
       : undefined;
     const certEmails = signerCert ? extractCertificateEmails(signerCert) : [];
-    const normalizedSender =
-      parseEmailAddress(params.senderEmail)?.normalized ??
-      params.senderEmail.toLowerCase();
     // security fix: reject email-less certificates (must explicitly list sender in SAN or Subject)
     const emailMatches =
       certEmails.length > 0 && certEmails.includes(normalizedSender);
@@ -972,9 +1017,14 @@ async function verifyCmsSignedData(params: {
           }
         }
         if (allowOverwrite) {
+          const remainingCertSecs = Math.max(
+            60,
+            Math.floor((certToCache.notAfter.value.getTime() - Date.now()) / 1000),
+          );
+          const cacheTtl = Math.max(60, Math.min(86400 * 90, remainingCertSecs));
           await params.kv
             .put(`smime-cert:${normalizedSender}`, certToPem(certToCache), {
-              expirationTtl: 86400 * 90,
+              expirationTtl: cacheTtl,
             })
             .catch(() => {});
           await params.kv.delete(`smime-miss:${normalizedSender}`).catch(() => {});

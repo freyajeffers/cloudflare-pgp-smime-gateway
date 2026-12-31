@@ -257,7 +257,8 @@ export interface InboundProcessResult {
     | "signed_plaintext"
     | "unsigned_plaintext"
     | "smime_decrypted"
-    | "smime_signed_plaintext";
+    | "smime_signed_plaintext"
+    | "passthrough";
   verification: SignatureVerificationResult;
   /** Decrypted binary-safe MIME entity (headers + body) when decrypted=true or clear-signed */
   plaintextEntityBytes?: Uint8Array;
