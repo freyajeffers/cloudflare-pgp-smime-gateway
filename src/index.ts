@@ -2005,7 +2005,8 @@ export async function handleEmailEvent(
         primarySmimeErr instanceof Error ? primarySmimeErr.message : String(primarySmimeErr);
       const isDecryptErr = /decrypt|EnvelopedData|recipient|key/i.test(errText);
       const hasCustomSmimeRoute = Boolean(
-        route.smimePrivateKeySecret || route.smimeCertPem,
+        route.smimePrivateKeySecret ||
+          (route.smimeCertPem && route.smimeCertPem !== env.SMIME_CERT_PEM),
       );
       const prevSmimeKeyPem =
         getEnvStringSecret(env, route.smimePrivateKeyPrevSecret) ||
@@ -2083,7 +2084,8 @@ export async function handleEmailEvent(
         primaryPgpErr instanceof Error ? primaryPgpErr.message : String(primaryPgpErr);
       const isDecryptErr = /decrypt|session key|secret key|decryption/i.test(errText);
       const hasCustomPgpRoute = Boolean(
-        route.privateKeySecret || route.privateKeyArmored,
+        route.privateKeySecret ||
+          (route.privateKeyArmored && route.privateKeyArmored !== env.PGP_PRIVATE_KEY),
       );
       const prevPgpKeyArmored =
         getEnvStringSecret(env, route.privateKeyPrevSecret) ||
