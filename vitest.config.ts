@@ -1,0 +1,16 @@
+import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+
+export default defineWorkersConfig({
+  test: {
+    poolOptions: {
+      workers: {
+        wrangler: { configPath: "./wrangler.jsonc" },
+        isolatedStorage: true,
+        miniflare: {
+          compatibilityDate: "2026-12-27",
+          kvNamespaces: ["PGP_ROUTING_KV"],
+        },
+      },
+    },
+  },
+});

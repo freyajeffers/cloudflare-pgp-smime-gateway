@@ -1,0 +1,24 @@
+{
+  "name": "cloudflare-pgp-smime-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bidirectional Cloudflare Workers PGP pass-through email routing Worker with OpenPGP.js sign/verify, WKD key discovery, and binary-safe Uint8Array 8bit MIME handling.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "openpgp": "^6.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.8.19",
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7",
+    "wrangler": "^4.10.0"
+  }
+}
