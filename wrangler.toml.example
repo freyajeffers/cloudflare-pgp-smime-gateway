@@ -1,0 +1,36 @@
+# Copy to wrangler.toml (gitignored) for manual local deploys,
+# or use GitHub Actions Variables/Secrets for automated deploys via .github/workflows/deploy.yml.
+
+name = "pgp-email-router"
+main = "src/index.ts"
+compatibility_date = "2026-12-27"
+workers_dev = false
+
+routes = [
+  { pattern = "pgp.example.com", custom_domain = true },
+  { pattern = "openpgpkey.pgp.example.com", custom_domain = true }
+]
+
+[limits]
+cpu_ms = 30000
+
+[triggers]
+# Weekly Monday 14:00 UTC check for OpenPGP & S/MIME key/cert expiration alerts
+crons = ["0 14 * * 1"]
+
+[[kv_namespaces]]
+binding = "PGP_ROUTING_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+RELAY_DOMAIN = "pgp.example.com"
+RELAY_FROM = "me@pgp.example.com"
+INBOUND_TARGET_DOMAIN = "example.com"
+DEFAULT_DESTINATION = "me@example.com"
+RELAY_DOMAINS_JSON = '{"pgp.example.com":{"relayFrom":"me@pgp.example.com","inboundTargetDomain":"example.com","defaultDestination":"me@example.com"}}'
+INBOUND_MODE = "decrypt_to_plaintext"
+OUTBOUND_PROTOCOL = "auto"
+REQUIRE_OUTBOUND_AUTH = "true"
+ALLOWED_OUTBOUND_SENDERS = "me@example.com"
+RESEND_SMTP_HOST = "smtp.resend.com"
+RESEND_SMTP_PORT = "465"

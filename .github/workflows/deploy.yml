@@ -1,0 +1,288 @@
+name: Test and Deploy PGP/S/MIME Email Gateway
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sync_secrets:
+        description: "Sync non-empty GitHub Secrets into Cloudflare Worker Secrets"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pgp-smime-gateway
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm test
+
+  deploy:
+    name: Deploy to Cloudflare Workers
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check deployment configuration
+        id: check_config
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KV_ID: ${{ vars.KV_NAMESPACE_ID }}
+          RELAY_DOMAIN: ${{ vars.RELAY_DOMAIN }}
+        run: |
+          if [[ -z "$CF_TOKEN" || -z "$CF_ACCOUNT" || -z "$KV_ID" || -z "$RELAY_DOMAIN" ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Cloudflare deploy because CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, vars.KV_NAMESPACE_ID, or vars.RELAY_DOMAIN is not configured yet. See docs/SETUP.md."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Render wrangler.deploy.toml from Repository Variables
+        if: steps.check_config.outputs.ready == 'true'
+        env:
+          WORKER_NAME: ${{ vars.WORKER_NAME }}
+          COMPATIBILITY_DATE: ${{ vars.COMPATIBILITY_DATE }}
+          KV_NAMESPACE_ID: ${{ vars.KV_NAMESPACE_ID }}
+          CRON_SCHEDULE: ${{ vars.CRON_SCHEDULE }}
+          CUSTOM_DOMAINS_JSON: ${{ vars.CUSTOM_DOMAINS_JSON }}
+          RELAY_DOMAIN: ${{ vars.RELAY_DOMAIN }}
+          RELAY_FROM: ${{ vars.RELAY_FROM }}
+          INBOUND_TARGET_DOMAIN: ${{ vars.INBOUND_TARGET_DOMAIN }}
+          DEFAULT_DESTINATION: ${{ vars.DEFAULT_DESTINATION }}
+          RELAY_DOMAINS_JSON: ${{ vars.RELAY_DOMAINS_JSON }}
+          INBOUND_MODE: ${{ vars.INBOUND_MODE }}
+          OUTBOUND_PROTOCOL: ${{ vars.OUTBOUND_PROTOCOL }}
+          OUTBOUND_SIGNED_FALLBACK_PROTOCOL: ${{ vars.OUTBOUND_SIGNED_FALLBACK_PROTOCOL }}
+          SMIME_REENCRYPT_CIPHER: ${{ vars.SMIME_REENCRYPT_CIPHER }}
+          INJECT_VERIFICATION_BANNER: ${{ vars.INJECT_VERIFICATION_BANNER }}
+          REWRITE_REPLY_ADDRESS: ${{ vars.REWRITE_REPLY_ADDRESS }}
+          REPLY_ADDRESS_STYLE: ${{ vars.REPLY_ADDRESS_STYLE }}
+          REPLY_TOKEN_TTL_SECONDS: ${{ vars.REPLY_TOKEN_TTL_SECONDS }}
+          PROTECT_SUBJECT: ${{ vars.PROTECT_SUBJECT }}
+          OUTBOUND_REQUIRE_ENCRYPTION: ${{ vars.OUTBOUND_REQUIRE_ENCRYPTION }}
+          DANE_REQUIRE_DNSSEC: ${{ vars.DANE_REQUIRE_DNSSEC }}
+          REQUIRE_OUTBOUND_AUTH: ${{ vars.REQUIRE_OUTBOUND_AUTH }}
+          ALLOWED_OUTBOUND_SENDERS: ${{ vars.ALLOWED_OUTBOUND_SENDERS }}
+          RESEND_SMTP_HOST: ${{ vars.RESEND_SMTP_HOST }}
+          RESEND_SMTP_PORT: ${{ vars.RESEND_SMTP_PORT }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os
+
+          def toml_str(value: str) -> str:
+              return json.dumps(value)
+
+          worker_name = os.environ.get("WORKER_NAME") or "pgp-email-router"
+          compat_date = os.environ.get("COMPATIBILITY_DATE") or "2026-12-27"
+          kv_id = os.environ["KV_NAMESPACE_ID"].strip()
+          cron = os.environ.get("CRON_SCHEDULE") or "0 14 * * 1"
+          relay_domain = os.environ["RELAY_DOMAIN"].strip()
+
+          raw_domains = os.environ.get("CUSTOM_DOMAINS_JSON", "").strip()
+          if raw_domains:
+              custom_domains = json.loads(raw_domains)
+              if not isinstance(custom_domains, list) or not all(isinstance(d, str) and d.strip() for d in custom_domains):
+                  raise SystemExit("vars.CUSTOM_DOMAINS_JSON must be a JSON array of non-empty hostnames")
+          else:
+              custom_domains = [relay_domain]
+
+          lines = [
+              f"name = {toml_str(worker_name)}",
+              'main = "src/index.ts"',
+              f"compatibility_date = {toml_str(compat_date)}",
+              "workers_dev = false",
+              "",
+              "routes = [",
+          ]
+          for idx, host in enumerate(custom_domains):
+              comma = "," if idx < len(custom_domains) - 1 else ""
+              lines.append(f"  {{ pattern = {toml_str(host.strip())}, custom_domain = true }}{comma}")
+          lines += [
+              "]",
+              "",
+              "[limits]",
+              "cpu_ms = 30000",
+              "",
+              "[triggers]",
+              f"crons = [{toml_str(cron)}]",
+              "",
+              "[[kv_namespaces]]",
+              'binding = "PGP_ROUTING_KV"',
+              f"id = {toml_str(kv_id)}",
+              "",
+              "[vars]",
+          ]
+
+          defaults = {
+              "INBOUND_MODE": "decrypt_to_plaintext",
+              "OUTBOUND_PROTOCOL": "auto",
+              "REQUIRE_OUTBOUND_AUTH": "true",
+              "RESEND_SMTP_HOST": "smtp.resend.com",
+              "RESEND_SMTP_PORT": "465",
+          }
+          var_keys = [
+              "RELAY_DOMAIN",
+              "RELAY_FROM",
+              "INBOUND_TARGET_DOMAIN",
+              "DEFAULT_DESTINATION",
+              "RELAY_DOMAINS_JSON",
+              "INBOUND_MODE",
+              "OUTBOUND_PROTOCOL",
+              "OUTBOUND_SIGNED_FALLBACK_PROTOCOL",
+              "SMIME_REENCRYPT_CIPHER",
+              "INJECT_VERIFICATION_BANNER",
+              "REWRITE_REPLY_ADDRESS",
+              "REPLY_ADDRESS_STYLE",
+              "REPLY_TOKEN_TTL_SECONDS",
+              "PROTECT_SUBJECT",
+              "OUTBOUND_REQUIRE_ENCRYPTION",
+              "DANE_REQUIRE_DNSSEC",
+              "REQUIRE_OUTBOUND_AUTH",
+              "ALLOWED_OUTBOUND_SENDERS",
+              "RESEND_SMTP_HOST",
+              "RESEND_SMTP_PORT",
+          ]
+          for key in var_keys:
+              val = os.environ.get(key, "").strip() or defaults.get(key, "")
+              if val:
+                  lines.append(f"{key} = {toml_str(val)}")
+
+          with open("wrangler.deploy.toml", "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          print(f"Generated wrangler.deploy.toml for worker '{worker_name}' with {len(custom_domains)} custom domain(s).")
+          PYEOF
+
+      - name: Deploy Worker to Cloudflare
+        if: steps.check_config.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --config wrangler.deploy.toml
+
+      - name: Sync non-empty Worker Secrets from GitHub Secrets
+        if: steps.check_config.outputs.ready == 'true' && (github.event_name == 'push' || inputs.sync_secrets != false)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PGP_PUBLIC_KEY: ${{ secrets.PGP_PUBLIC_KEY }}
+          PGP_PRIVATE_KEY: ${{ secrets.PGP_PRIVATE_KEY }}
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_PRIVATE_KEY_PREV: ${{ secrets.PGP_PRIVATE_KEY_PREV }}
+          PGP_PASSPHRASE_PREV: ${{ secrets.PGP_PASSPHRASE_PREV }}
+          SMIME_CERT_PEM: ${{ secrets.SMIME_CERT_PEM }}
+          SMIME_PRIVATE_KEY_PEM: ${{ secrets.SMIME_PRIVATE_KEY_PEM }}
+          SMIME_CHAIN_PEM: ${{ secrets.SMIME_CHAIN_PEM }}
+          SMIME_CERT_PEM_PREV: ${{ secrets.SMIME_CERT_PEM_PREV }}
+          SMIME_PRIVATE_KEY_PEM_PREV: ${{ secrets.SMIME_PRIVATE_KEY_PEM_PREV }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          OUTBOUND_API_TOKEN: ${{ secrets.OUTBOUND_API_TOKEN }}
+          RESEND_WEBHOOK_SECRET: ${{ secrets.RESEND_WEBHOOK_SECRET }}
+          EXTRA_SECRETS_JSON: ${{ secrets.EXTRA_SECRETS_JSON }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, subprocess, tempfile
+
+          keys = [
+              "PGP_PUBLIC_KEY",
+              "PGP_PRIVATE_KEY",
+              "PGP_PASSPHRASE",
+              "PGP_PRIVATE_KEY_PREV",
+              "PGP_PASSPHRASE_PREV",
+              "SMIME_CERT_PEM",
+              "SMIME_PRIVATE_KEY_PEM",
+              "SMIME_CHAIN_PEM",
+              "SMIME_CERT_PEM_PREV",
+              "SMIME_PRIVATE_KEY_PEM_PREV",
+              "RESEND_API_KEY",
+              "OUTBOUND_API_TOKEN",
+              "RESEND_WEBHOOK_SECRET",
+          ]
+          payload = {k: os.environ[k] for k in keys if os.environ.get(k, "").strip()}
+
+          extra = os.environ.get("EXTRA_SECRETS_JSON", "").strip()
+          if extra:
+              parsed = json.loads(extra)
+              if not isinstance(parsed, dict):
+                  raise SystemExit("secrets.EXTRA_SECRETS_JSON must be a JSON object of secret key/value pairs")
+              for k, v in parsed.items():
+                  if isinstance(k, str) and isinstance(v, str) and v.strip():
+                      payload[k] = v
+
+          if not payload:
+              print("No Worker secrets provided in GitHub Secrets; preserving existing Cloudflare Worker secrets.")
+              raise SystemExit(0)
+
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+              json.dump(payload, tf)
+              temp_path = tf.name
+
+          try:
+              print(f"Syncing {len(payload)} Worker secret(s) via wrangler secret bulk...")
+              subprocess.run(
+                  ["npx", "wrangler", "secret", "bulk", temp_path, "--config", "wrangler.deploy.toml"],
+                  check=True,
+              )
+          finally:
+              os.remove(temp_path)
+          PYEOF
+
+      - name: Verify live /health endpoints
+        if: steps.check_config.outputs.ready == 'true'
+        env:
+          RELAY_DOMAIN: ${{ vars.RELAY_DOMAIN }}
+          CUSTOM_DOMAINS_JSON: ${{ vars.CUSTOM_DOMAINS_JSON }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, subprocess
+
+          raw = os.environ.get("CUSTOM_DOMAINS_JSON", "").strip()
+          hosts = json.loads(raw) if raw else [os.environ["RELAY_DOMAIN"].strip()]
+          targets = [h.strip() for h in hosts if not h.strip().startswith("openpgpkey.")]
+          for host in targets:
+              url = f"https://{host}/health"
+              out = subprocess.check_output(["curl", "-fsS", "--max-time", "15", url], text=True)
+              data = json.loads(out)
+              if not data.get("ok"):
+                  raise SystemExit(f"Health check failed on {url}: {out}")
+              print(f"[PASS] {url} -> ok=true")
+          PYEOF

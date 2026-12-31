@@ -1,0 +1,16 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.local
+wrangler.toml
+wrangler.deploy.toml
+dist/
+coverage/
+*.pem
+*.asc
+*.key
+*.p12
+*.pfx
+*.der
+.DS_Store

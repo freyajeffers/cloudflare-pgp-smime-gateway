@@ -3,47 +3,25 @@
   "name": "pgp-email-router",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-27",
-  // Dual-protocol OpenPGP (RFC 3156) + S/MIME (RFC 8551) multi-domain email gateway .
   "limits": {
     "cpu_ms": 30000
   },
-  // Serves both pgp.example.com AND pgp.family.example from one Worker while keeping
-  // iCloud Mail untouched on both apex domains.
-  //
-  // Weekly Monday 14:00 UTC Cron check for OpenPGP & S/MIME key/cert expiration alerts (<=30d / <=7d):
   "triggers": {
     "crons": ["0 14 * * 1"]
   },
-  // Recommended KV namespace for short reply tokens, policies, TOFU drift, replay dedupe, S/MIME cert cache, & key caching:
-  // Create with: npx wrangler kv namespace create PGP_ROUTING_KV
-  // "kv_namespaces": [
-  //   {
-  //     "binding": "PGP_ROUTING_KV",
-  //     "id": "<YOUR_KV_NAMESPACE_ID>"
-  //   }
-  // ],
   "vars": {
     "RELAY_DOMAIN": "pgp.example.com",
     "RELAY_FROM": "me@pgp.example.com",
     "INBOUND_TARGET_DOMAIN": "example.com",
     "DEFAULT_DESTINATION": "me@example.com",
-    // Multi-domain map served by this single Worker (pgp.example.com + pgp.family.example):
-    "RELAY_DOMAINS_JSON": "{\"pgp.example.com\":{\"relayFrom\":\"me@pgp.example.com\",\"inboundTargetDomain\":\"example.com\",\"defaultDestination\":\"me@example.com\"},\"pgp.family.example\":{\"relayFrom\":\"owner@pgp.family.example\",\"inboundTargetDomain\":\"family.example\",\"defaultDestination\":\"owner@family.example\"}}",
-    // "decrypt_to_plaintext" (default), "retain_encryption", OR "reencrypt_smime" (native Apple Mail lock; fails closed)
+    "RELAY_DOMAINS_JSON": "{\"pgp.example.com\":{\"relayFrom\":\"me@pgp.example.com\",\"inboundTargetDomain\":\"example.com\",\"defaultDestination\":\"me@example.com\"}}",
     "INBOUND_MODE": "decrypt_to_plaintext",
-    // "auto" (default: auto-negotiates S/MIME vs OpenPGP in parallel), "pgp", or "smime"
     "OUTBOUND_PROTOCOL": "auto",
-    // Signed-only fallback when no recipient key/cert exists: "smime" or "pgp"
     "OUTBOUND_SIGNED_FALLBACK_PROTOCOL": "pgp",
-    // S/MIME cipher for reencrypt_smime ("AES-CBC" default for max Apple Mail compatibility, or "AES-GCM")
     "SMIME_REENCRYPT_CIPHER": "AES-CBC",
-    // Injects a dark-mode-safe PGP/S/MIME verification & TOFU-drift banner into text/plain & text/html
     "INJECT_VERIFICATION_BANNER": "true",
-    // Rewrites inbound From/Reply-To so hitting Reply in Apple Mail auto-routes outbound
     "REWRITE_REPLY_ADDRESS": "true",
-    // "auto" uses short KV tokens `r+<token>@` when PGP_ROUTING_KV is bound, else `out+<local>=<domain>@`
     "REPLY_ADDRESS_STYLE": "auto",
-    // 90-day TTL for short KV reply tokens
     "REPLY_TOKEN_TTL_SECONDS": "7776000",
     "PROTECT_SUBJECT": "false",
     "MAX_RAW_BYTES": "12000000",
@@ -55,12 +33,10 @@
     "EMIT_AUTOCRYPT_HEADER": "true",
     "EMIT_AUTOCRYPT_GOSSIP": "true",
     "SEND_OWNER_DSN_ON_FAILURE": "true",
-    // Ordered OpenPGP key discovery waterfall (fast tier raced in parallel, then HKP tier):
     "KEY_DISCOVERY_ORDER": "wkd,dane,keys_openpgp_org,mailvelope,proton_hkp,ubuntu_hkp,autocrypt_cache",
-    // Require DNSSEC AD=true for DANE OPENPGPKEY (RFC 7929) & DANE SMIMEA (RFC 8162) lookups:
     "DANE_REQUIRE_DNSSEC": "true",
     "REQUIRE_OUTBOUND_AUTH": "true",
-    "ALLOWED_OUTBOUND_SENDERS": "me@example.com,owner@family.example,owner@external.example,member@family.example",
+    "ALLOWED_OUTBOUND_SENDERS": "me@example.com",
     "RESEND_SMTP_HOST": "smtp.resend.com",
     "RESEND_SMTP_PORT": "465"
   }
