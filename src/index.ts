@@ -959,7 +959,7 @@ export async function processOutboundEmail(
   // For multi-recipient group threads (multiple To: or any Cc:), encrypt & deliver per recipient
   // so heterogeneous PGP + S/MIME recipients each receive valid ciphertext in the same group thread.
   if (allRecipients.length > 1) {
-    // v9/Autocrypt-Gossip: pre-discover peer OpenPGP keys once and reuse across per-recipient sends
+    // Autocrypt-Gossip: pre-discover peer OpenPGP keys once and reuse across per-recipient sends
     const emitGossip = (env.EMIT_AUTOCRYPT_GOSSIP ?? "true") !== "false";
     const gossipHeadersByPeer = new Map<string, string>();
     const preDiscoveredPgp = new Map<string, import("./types.js").WkdLookupResult>();
@@ -1596,7 +1596,7 @@ export async function handleEmailEvent(
       return;
     }
 
-    // v8/replay deduplication (24h KV window keyed by Message-ID, or SHA-256 fallback if absent)
+    // Replay deduplication (24h KV window keyed by Message-ID, or SHA-256 fallback if absent)
     const triggerMessageId = message.headers.get("message-id")?.trim();
     const replayKey = triggerMessageId
       ? `outbound-seen:${(await sha256Hex(triggerMessageId)).slice(0, 24)}`
@@ -2171,7 +2171,7 @@ export async function handleEmailEvent(
     }
   }
 
-  // v9.1/Proton Mail interop: opportunistically cache attached application/pgp-keys (.asc) matching sender
+  // Proton Mail interop: opportunistically cache attached application/pgp-keys (.asc) matching sender
   // Requires either a verified inbound signature or passing Cloudflare DMARC/SPF+DKIM auth to prevent spoofed poisoning.
   const canTrustAttachedKey =
     inboundResult.verification.status === "valid" ||
@@ -2276,7 +2276,7 @@ export async function handleEmailEvent(
 
   let plaintextEmailBytes: Uint8Array;
   if (route.inboundMode === "reencrypt_smime") {
-    // v8/security fix: fail closed when reencrypt_smime lacks a valid, unexpired, encryption-capable cert
+    // Security hardening: fail closed when reencrypt_smime lacks a valid, unexpired, encryption-capable cert
     const targetSmimeCertPem = route.smimeCertPem || env.SMIME_CERT_PEM;
     if (!targetSmimeCertPem) {
       message.setReject(
