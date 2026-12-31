@@ -546,7 +546,7 @@ export async function discoverSmimeCertificate(
               expirationTtl: cacheTtl,
             })
             .catch(() => {});
-          await options.kv.delete(missKey).catch(() => {});
+          await options.kv.delete?.(missKey)?.catch(() => {});
         }
         return { status: "found", method: "dane_smimea", certificate: cert };
       } catch {

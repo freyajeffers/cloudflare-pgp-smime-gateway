@@ -675,7 +675,7 @@ export async function discoverPublicKeyViaWkd(
         { expirationTtl: ttl },
       )
       .catch(() => {});
-    await options.kv.delete(missKey).catch(() => {});
+    await options.kv.delete?.(missKey)?.catch(() => {});
   };
 
   const runSingleSource = async (

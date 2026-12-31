@@ -354,7 +354,7 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
     });
 
     const ctx = createExecutionContext();
-    await handleEmailEvent(inboundMsg.message, makeBaseEnv(), ctx, {
+    await handleEmailEvent(inboundMsg.message, { ...makeBaseEnv(), REPLY_ADDRESS_STYLE: "encoded_out" }, ctx, {
       fetchImpl: mockFetch,
       sendRawImpl,
     });
@@ -792,6 +792,9 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
       put: vi.fn(async (key: string, value: string | ArrayBuffer) => {
         kvStore.set(key, value);
       }),
+      delete: vi.fn(async (key: string) => {
+        kvStore.delete(key);
+      }),
     } as unknown as KVNamespace;
 
     const { sent, sendRawImpl } = createMockResendTransport();
@@ -1036,6 +1039,9 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
       }),
       put: vi.fn(async (key: string, value: string | ArrayBuffer) => {
         kvStore.set(key, value);
+      }),
+      delete: vi.fn(async (key: string) => {
+        kvStore.delete(key);
       }),
     } as unknown as KVNamespace;
 
@@ -1368,7 +1374,7 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
 describe("security, MIME, key-card, health, and SMTPS hardening", () => {
   it("decodes and re-encodes RFC 2047 UTF-8 display names and subjects", () => {
     const encoded = "=?UTF-8?B?UmU6IENhZsOpIPCfkqEgTWVldGluZw==?=";
-    expect(decodeRfc2047(encoded)).toBe("Re: Café 💌 Meeting");
+    expect(decodeRfc2047(encoded)).toBe("Re: Café 💡 Meeting");
     const qEncoded = "=?UTF-8?Q?Hello_Caf=C3=A9?=";
     expect(decodeRfc2047(qEncoded)).toBe("Hello Café");
     const reEncoded = encodeRfc2047Header("Café 💌 Meeting");
