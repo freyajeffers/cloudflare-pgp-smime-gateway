@@ -11,7 +11,10 @@ import {
   detectEncryptedKind,
   encodeOutboundReplyAddress,
   extractAndStripComposeDirectives,
+  extractAttachedPgpKeysFromMime,
   generateMessageId,
+  injectProtectedHeadersIntoMimeEntity,
+  stripEchoedVerificationBanner,
   injectVerificationBannerBytes,
   sanitizeHeaderValue,
   splitRawEmailBytes,
@@ -309,6 +312,7 @@ function resolveSenderIdentityFromRoute(
     pgpPublicKeyArmored: route.publicKeyArmored,
     pgpPrivateKeyArmored,
     pgpPrivateKeyPassphrase:
+      getEnvStringSecret(env, route.passphraseSecret) ||
       getEnvStringSecret(env, route.privateKeyPassphrase) ||
       route.privateKeyPassphrase,
     smimeCertPem: route.smimeCertPem,
@@ -1036,6 +1040,7 @@ async function processSingleRecipientOutbound(
             recipientCert: recipientSmimeCert,
             senderCert: signerCert,
             cipher: "AES-CBC",
+            rsaPadding: outboundPolicy?.smimeRsaPadding ?? env.SMIME_RSA_PADDING,
           });
           mode = didSign ? "encrypted_and_signed" : "encrypted_only";
           baseExtraHeaders["X-PGP-Relay-Action"] = `smime_${mode}`;
@@ -1191,13 +1196,13 @@ async function processSingleRecipientOutbound(
         protectedHeaders,
       });
 
-  // If rawMimeEntityBase64 was provided (e.g. email-triggered group send@) and we have gossip headers, prepend them
-  if (req.rawMimeEntityBase64 && recipientKey && gossipHeaders.length > 0) {
-    const gossipPrefix = new TextEncoder().encode(`${gossipHeaders.join("\r\n")}\r\n`);
-    const merged = new Uint8Array(gossipPrefix.byteLength + innerEntityBytes.byteLength);
-    merged.set(gossipPrefix, 0);
-    merged.set(innerEntityBytes, gossipPrefix.byteLength);
-    innerEntityBytes = merged;
+  // Inject Protected Headers (Subject/From/To + protected-headers="v1") and Autocrypt-Gossip on rawMimeEntityBase64
+  if (req.rawMimeEntityBase64 && recipientKey && innerProtectedList.length > 0) {
+    innerEntityBytes = injectProtectedHeadersIntoMimeEntity(
+      innerEntityBytes,
+      innerProtectedList,
+      Boolean(protectSubject),
+    );
   }
 
   const messageId = req.messageId;
@@ -1429,26 +1434,6 @@ export async function handleEmailEvent(
     }
 
     const originalSubject = message.headers.get("subject") || "(no subject)";
-    const protectSubject = env.PROTECT_SUBJECT === "true";
-    const protectedInnerHeaders = protectSubject
-      ? [
-          `Subject: ${sanitizeHeaderValue(originalSubject)}`,
-          `From: ${sanitizeHeaderValue(env.RELAY_FROM)}`,
-          `To: ${sanitizeHeaderValue(outboundTrigger.targetTo)}`,
-        ]
-      : [];
-
-    const sourceEntityBytes =
-      outboundTrigger.cleanedEntityBytes ?? baseInnerEntity;
-    const sourceSplit = splitRawEmailBytes(sourceEntityBytes);
-    const innerEntityBytes =
-      protectedInnerHeaders.length > 0 && sourceSplit.separator
-        ? buildInnerMimeEntityBytes(
-            sourceSplit.headerBytes,
-            sourceSplit.bodyBytes,
-            protectedInnerHeaders,
-          )
-        : sourceEntityBytes;
 
     // Restore exact external In-Reply-To & preserve full References chain (including Apple Mail's Message-ID)
     // so both Apple Mail and the external recipient stay in ONE single thread.
@@ -1467,6 +1452,28 @@ export async function handleEmailEvent(
       env,
     );
 
+    // Strip echoed internal verification banners on BOTH r+<token>@ replies and send@ composes
+    const scrubbedEntityBytes = stripEchoedVerificationBanner(
+      outboundTrigger.cleanedEntityBytes ?? baseInnerEntity,
+    );
+
+    // Merge stored encrypted group CC peers when replying via r+<token>@ so Apple Mail Reply stays encrypted to the full group
+    const mergedCcSet = new Set<string>(
+      outboundTrigger.targetCcList.map((a) => a.toLowerCase()),
+    );
+    const toLowerSet = new Set(
+      outboundTrigger.targetToList.map((a) => a.toLowerCase()),
+    );
+    if (outboundTrigger.storedReply?.groupCc) {
+      for (const peer of outboundTrigger.storedReply.groupCc) {
+        const lp = peer.toLowerCase();
+        if (!toLowerSet.has(lp) && lp !== activeFrom.toLowerCase()) {
+          mergedCcSet.add(lp);
+        }
+      }
+    }
+    const mergedCcList = Array.from(mergedCcSet);
+
     const outboundThread = buildOutboundThreadHeaders({
       incomingMessageId: message.headers.get("message-id"),
       incomingInReplyTo: message.headers.get("in-reply-to"),
@@ -1480,10 +1487,10 @@ export async function handleEmailEvent(
         {
           from: activeFrom,
           to: outboundTrigger.targetToList,
-          cc: outboundTrigger.targetCcList.length > 0 ? outboundTrigger.targetCcList : undefined,
+          cc: mergedCcList.length > 0 ? mergedCcList : undefined,
           subject: originalSubject,
           protocol: outboundTrigger.protocolOverride ?? outboundTrigger.storedReply?.preferredProtocol,
-          rawMimeEntityBase64: bytesToBase64(innerEntityBytes),
+          rawMimeEntityBase64: bytesToBase64(scrubbedEntityBytes),
           inReplyTo: outboundThread.inReplyTo,
           references: outboundThread.references,
           replyTo: activeFrom,
@@ -1609,6 +1616,32 @@ export async function handleEmailEvent(
       recipientBaseEmail,
     );
     autoReplyAddr = encodeShortReplyAddress(computedShortToken, activeInboundDomain);
+    // Extract external group CC peers so encrypted group replies via Apple Mail stay encrypted
+    const inboundGroupCc: string[] = [];
+    const rawCcHeader = message.headers.get("cc") || "";
+    const rawToHeader = message.headers.get("to") || "";
+    const selfAddresses = new Set(
+      [
+        parsedInboundTo?.normalized,
+        recipientBaseEmail,
+        activeRelayFrom.toLowerCase(),
+        route.destination.toLowerCase(),
+        senderForWkd.toLowerCase(),
+      ].filter(Boolean) as string[],
+    );
+    for (const rawList of [rawCcHeader, rawToHeader]) {
+      for (const token of rawList.split(",")) {
+        const parsedPeer = parseEmailAddress(token);
+        if (
+          parsedPeer &&
+          !selfAddresses.has(parsedPeer.normalized) &&
+          !inboundGroupCc.includes(parsedPeer.normalized)
+        ) {
+          inboundGroupCc.push(parsedPeer.normalized);
+        }
+      }
+    }
+
     await saveReplyTokenRecord(
       env.PGP_ROUTING_KV,
       computedShortToken,
@@ -1618,6 +1651,7 @@ export async function handleEmailEvent(
         ownerRoute: recipientBaseEmail,
         recipientAlias,
         relayDomain: activeInboundDomain,
+        ...(inboundGroupCc.length > 0 ? { groupCc: inboundGroupCc } : {}),
         originalMessageId: inboundThread.originalMessageId,
         originalReferences: inboundThread.references,
         subject: originalSubject,
@@ -1814,7 +1848,8 @@ export async function handleEmailEvent(
     }
     const privateKey = await loadPrivateKey(
       privateKeyArmored,
-      getEnvStringSecret(env, route.privateKeyPassphrase) ??
+      getEnvStringSecret(env, route.passphraseSecret) ??
+        getEnvStringSecret(env, route.privateKeyPassphrase) ??
         route.privateKeyPassphrase ??
         env.PGP_PRIVATE_KEY_PASSPHRASE,
     );
@@ -1910,6 +1945,58 @@ export async function handleEmailEvent(
     }
   }
 
+  // Proton Mail interop: opportunistically cache attached application/pgp-keys (.asc) matching sender
+  if (env.PGP_ROUTING_KV && senderForWkd) {
+    try {
+      const attachedArmoredKeys = [
+        ...extractAttachedPgpKeysFromMime(rawBytes),
+        ...(inboundResult.decrypted && inboundResult.plaintextEntityBytes
+          ? extractAttachedPgpKeysFromMime(inboundResult.plaintextEntityBytes)
+          : []),
+      ];
+      for (const armored of attachedArmoredKeys) {
+        const candidateKey = await openpgp.readKey({ armoredKey: armored });
+        const keyEmails = candidateKey
+          .getUserIDs()
+          .map((uid) => parseEmailAddress(uid)?.normalized)
+          .filter((e): e is string => Boolean(e));
+        if (!keyEmails.includes(senderForWkd.toLowerCase())) continue;
+
+        const cacheKey = `wkd:${senderForWkd.toLowerCase()}`;
+        const existingArmored = await env.PGP_ROUTING_KV.get(cacheKey);
+        let allowCache = true;
+        if (existingArmored) {
+          try {
+            const existingKey = await openpgp.readKey({ armoredKey: existingArmored });
+            const existingExp = await existingKey.getExpirationTime();
+            const isExistingExpired =
+              existingExp instanceof Date && existingExp.getTime() < Date.now();
+            if (
+              !isExistingExpired &&
+              existingKey.getFingerprint() !== candidateKey.getFingerprint()
+            ) {
+              // Prevent mid-validity TOFU cache poisoning from untrusted attachment
+              allowCache = false;
+            }
+          } catch {
+            // Overwrite unreadable cache entry
+          }
+        }
+        if (allowCache) {
+          await env.PGP_ROUTING_KV.put(cacheKey, armored, {
+            expirationTtl: 86400 * 30,
+          }).catch(() => {});
+          await env.PGP_ROUTING_KV.delete(`wkd-miss:${senderForWkd.toLowerCase()}`).catch(
+            () => {},
+          );
+        }
+        break;
+      }
+    } catch {
+      // Non-fatal: ignore malformed attached .asc keys
+    }
+  }
+
   // Inject visible inline PGP/WKD verification banner into text/plain & text/html parts
   // (raw binary/8bit attachments are never mutated)
   if (route.injectBanner) {
@@ -1928,6 +2015,9 @@ export async function handleEmailEvent(
     "X-Original-To": message.to,
     ...(inboundThread.originalMessageId
       ? { "X-Original-Message-ID": inboundThread.originalMessageId }
+      : {}),
+    ...(inboundResult.decrypted && message.headers.get("cc")
+      ? { "X-PGP-Group-CC": sanitizeHeaderValue(message.headers.get("cc")!) }
       : {}),
   };
   if (inboundResult.verification.fingerprint) {

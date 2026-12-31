@@ -300,6 +300,31 @@ export function isCertificateCurrentlyValid(
 /**
  * Exports a parsed PKIjs X.509 certificate as raw DER bytes (for /smime.cer downloads).
  */
+
+/**
+ * Checks whether an X.509 certificate's KeyUsage extension (OID 2.5.29.15) permits encryption.
+ * Returns true if KeyUsage is absent (per RFC 5280), or if keyEncipherment (bit 2, 0x20)
+ * or keyAgreement (bit 4, 0x08) is set. Rejects digitalSignature-only enterprise signing certs.
+ */
+export function certSupportsEncryption(cert: pkijs.Certificate): boolean {
+  const kuExt = cert.extensions?.find((ext) => ext.extnID === "2.5.29.15");
+  if (!kuExt) return true;
+  try {
+    const parsed = kuExt.parsedValue;
+    const rawBits =
+      parsed instanceof asn1js.BitString
+        ? new Uint8Array(parsed.valueBlock.valueHexView)
+        : undefined;
+    if (!rawBits || rawBits.byteLength === 0) return true;
+    const firstByte = rawBits[0];
+    // RFC 5280 KeyUsage bit positions in MSB-first bitstring:
+    // bit 0 (0x80): digitalSignature, bit 2 (0x20): keyEncipherment, bit 4 (0x08): keyAgreement
+    return (firstByte & 0x20) !== 0 || (firstByte & 0x08) !== 0;
+  } catch {
+    return true;
+  }
+}
+
 export function certToDer(cert: pkijs.Certificate): Uint8Array {
   return new Uint8Array(cert.toSchema().toBER(false));
 }
@@ -547,6 +572,7 @@ export async function encryptSmimeEnveloped(params: {
   recipientCert: pkijs.Certificate;
   senderCert?: pkijs.Certificate;
   cipher?: "AES-CBC" | "AES-GCM";
+  rsaPadding?: "RSA-OAEP" | "RSAES-PKCS1-v1_5";
 }): Promise<Uint8Array> {
   const enveloped = new pkijs.EnvelopedData();
 
@@ -554,6 +580,8 @@ export async function encryptSmimeEnveloped(params: {
     const algId = cert.subjectPublicKeyInfo.algorithm.algorithmId;
     if (algId === OID_EC_PUBLIC_KEY) {
       enveloped.addRecipientByCertificate(cert, { kdfAlgorithm: "SHA-256" });
+    } else if (params.rsaPadding === "RSAES-PKCS1-v1_5") {
+      enveloped.addRecipientByCertificate(cert);
     } else {
       enveloped.addRecipientByCertificate(cert, { oaepHashAlgorithm: "SHA-256" });
     }
@@ -783,33 +811,59 @@ async function verifyCmsSignedData(params: {
     const emailMatches =
       certEmails.length > 0 && certEmails.includes(normalizedSender);
 
-    // Opportunistically cache verified sender S/MIME cert in KV with TOFU cache-poisoning guard
+    // Opportunistically cache verified sender S/MIME encryption cert in KV:
+    // - Guards against dual-key enterprise S/MIME where signerCert is digitalSignature-only
+    // - Allows annual renewal overwrite when the previously cached cert has expired
     if (verifyRes.signatureVerified && signerCert && emailMatches && params.kv) {
-      let allowOverwrite = true;
-      if (!checkChain) {
-        try {
-          const existingPem = await params.kv.get(`smime-cert:${normalizedSender}`);
-          if (existingPem) {
-            const existingCert = parsePemCertificates(existingPem)[0];
-            if (existingCert) {
-              const existingThumb = await getCertificateThumbprintSha256(existingCert);
-              if (thumbprint && existingThumb !== thumbprint) {
-                // Refuse silent TOFU overwrite when cert thumbprint changed without trusted CA verification
-                allowOverwrite = false;
-              }
+      let certToCache: pkijs.Certificate | undefined =
+        isCertificateCurrentlyValid(signerCert) && certSupportsEncryption(signerCert)
+          ? signerCert
+          : undefined;
+
+      if (!certToCache && signedData.certificates) {
+        for (const candidate of signedData.certificates) {
+          if (candidate instanceof pkijs.Certificate) {
+            const candEmails = extractCertificateEmails(candidate);
+            if (
+              candEmails.includes(normalizedSender) &&
+              isCertificateCurrentlyValid(candidate) &&
+              certSupportsEncryption(candidate)
+            ) {
+              certToCache = candidate;
+              break;
             }
           }
-        } catch {
-          // Proceed with write if existing entry is unreadable
         }
       }
-      if (allowOverwrite && isCertificateCurrentlyValid(signerCert)) {
-        await params.kv
-          .put(`smime-cert:${normalizedSender}`, certToPem(signerCert), {
-            expirationTtl: 86400 * 90,
-          })
-          .catch(() => {});
-        await params.kv.delete(`smime-miss:${normalizedSender}`).catch(() => {});
+
+      if (certToCache) {
+        const cacheThumb = await getCertificateThumbprintSha256(certToCache);
+        let allowOverwrite = true;
+        if (!checkChain) {
+          try {
+            const existingPem = await params.kv.get(`smime-cert:${normalizedSender}`);
+            if (existingPem) {
+              const existingCert = parsePemCertificates(existingPem)[0];
+              if (existingCert && isCertificateCurrentlyValid(existingCert)) {
+                const existingThumb = await getCertificateThumbprintSha256(existingCert);
+                if (cacheThumb && existingThumb !== cacheThumb) {
+                  // Refuse mid-validity silent TOFU overwrite without trusted CA chain verification
+                  allowOverwrite = false;
+                }
+              }
+            }
+          } catch {
+            // Proceed with write if existing entry is unreadable
+          }
+        }
+        if (allowOverwrite) {
+          await params.kv
+            .put(`smime-cert:${normalizedSender}`, certToPem(certToCache), {
+              expirationTtl: 86400 * 90,
+            })
+            .catch(() => {});
+          await params.kv.delete(`smime-miss:${normalizedSender}`).catch(() => {});
+        }
       }
     }
 

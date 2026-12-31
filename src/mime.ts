@@ -1442,7 +1442,7 @@ function processLeafPartForToDirective(
   }
 
   const newBodyBytes = wasBase64
-    ? encoder.encode(wrapBase64Lines(bytesToBase64(encoder.encode(updatedText))))
+    ? encoder.encode(wrapBase6476(bytesToBase64(encoder.encode(updatedText))))
     : encoder.encode(updatedText);
 
   if (!hasHeaders) {
@@ -2009,4 +2009,322 @@ export function extractAndStripComposeDirectives(
         cleanedEntityBytes: leaf.bytes,
       }
     : null;
+}
+
+
+/**
+ * Injects RFC 9788 / Memory Hole protected headers (Subject, From, To, Autocrypt-Gossip)
+ * into an existing binary-safe MIME entity and appends `; protected-headers="v1"` to
+ * its top-level Content-Type header when `markProtectedHeadersV1` is true.
+ */
+export function injectProtectedHeadersIntoMimeEntity(
+  entityBytes: Uint8Array,
+  protectedHeaders: string[],
+  markProtectedHeadersV1 = true,
+): Uint8Array {
+  if (protectedHeaders.length === 0) return entityBytes;
+  const split = splitRawEmailBytes(entityBytes);
+  if (!split.separator) {
+    const prefix = encoder.encode(`${protectedHeaders.join(CRLF)}${CRLF}`);
+    return concatBytes(prefix, entityBytes);
+  }
+
+  let headerText = decoder.decode(split.headerBytes);
+  if (markProtectedHeadersV1 && !/protected-headers\s*=/i.test(headerText)) {
+    const unfolded = headerText.replace(/
+?
+([ 	]+)/g, " ");
+    const lines = unfolded.split(/
+?
+/);
+    const updatedLines = lines.map((line) => {
+      if (/^content-type\s*:/i.test(line)) {
+        return `${line}; protected-headers="v1"`;
+      }
+      return line;
+    });
+    headerText = updatedLines.join(CRLF);
+  }
+
+  const existingNames = new Set(
+    headerText
+      .split(/
+?
+/)
+      .map((l) => l.split(":")[0]?.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const toPrepend = protectedHeaders.filter((h) => {
+    const name = h.split(":")[0]?.trim().toLowerCase();
+    // Always allow multiple Autocrypt-Gossip headers; avoid duplicating Subject/From/To
+    if (name === "autocrypt-gossip") return true;
+    return !existingNames.has(name);
+  });
+
+  if (toPrepend.length === 0 && headerText === decoder.decode(split.headerBytes)) {
+    return entityBytes;
+  }
+
+  const combinedHeaders =
+    toPrepend.length > 0
+      ? `${toPrepend.join(CRLF)}${CRLF}${headerText}`
+      : headerText;
+
+  return concatBytes(
+    encoder.encode(combinedHeaders),
+    encoder.encode(split.separator),
+    split.bodyBytes,
+  );
+}
+
+/**
+ * Recursively strips echoed internal verification banners (`data-pgp-gateway-banner="1"`
+ * in HTML parts and `[PGP Gateway]` status blocks in plain text parts) from outbound
+ * replies so internal TOFU/WKD diagnostic headers are never quoted back to external peers.
+ */
+export function stripEchoedVerificationBanner(
+  entityBytes: Uint8Array,
+  depth = 0,
+): Uint8Array {
+  if (depth > 4) return entityBytes;
+  const split = splitRawEmailBytes(entityBytes);
+  if (!split.separator) return entityBytes;
+
+  const ct = (getHeaderValue(split.headerBytes, "content-type") || "text/plain").toLowerCase();
+  const cte = (getHeaderValue(split.headerBytes, "content-transfer-encoding") || "7bit")
+    .trim()
+    .toLowerCase();
+  const disp = (getHeaderValue(split.headerBytes, "content-disposition") || "").toLowerCase();
+
+  if (disp.startsWith("attachment")) return entityBytes;
+
+  if (ct.startsWith("multipart/")) {
+    const boundary = extractMimeBoundary(
+      getHeaderValue(split.headerBytes, "content-type") || "",
+    );
+    if (!boundary) return entityBytes;
+
+    const { bodyBytes } = split;
+    const delim = encoder.encode(`--${boundary}`);
+    const firstDelim = indexOfBytes(bodyBytes, delim, 0);
+    if (firstDelim === -1) return entityBytes;
+
+    const outChunks: Uint8Array[] = [bodyBytes.subarray(0, firstDelim)];
+    let changed = false;
+    let cursor = firstDelim;
+
+    while (cursor < bodyBytes.byteLength) {
+      let lineEnd = cursor + delim.byteLength;
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x2d &&
+        bodyBytes[lineEnd + 1] === 0x2d
+      ) {
+        outChunks.push(bodyBytes.subarray(cursor));
+        break;
+      }
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x0d &&
+        bodyBytes[lineEnd + 1] === 0x0a
+      ) {
+        lineEnd += 2;
+      } else if (lineEnd < bodyBytes.byteLength && bodyBytes[lineEnd] === 0x0a) {
+        lineEnd += 1;
+      }
+      outChunks.push(bodyBytes.subarray(cursor, lineEnd));
+
+      const partStart = lineEnd;
+      const nextDelim = indexOfBytes(bodyBytes, delim, partStart);
+      if (nextDelim === -1) {
+        outChunks.push(bodyBytes.subarray(partStart));
+        break;
+      }
+
+      let partEnd = nextDelim;
+      if (
+        partEnd >= 2 &&
+        bodyBytes[partEnd - 2] === 0x0d &&
+        bodyBytes[partEnd - 1] === 0x0a
+      ) {
+        partEnd -= 2;
+      } else if (partEnd >= 1 && bodyBytes[partEnd - 1] === 0x0a) {
+        partEnd -= 1;
+      }
+
+      const partBytes = bodyBytes.subarray(partStart, partEnd);
+      const trailing = bodyBytes.subarray(partEnd, nextDelim);
+      const cleaned = stripEchoedVerificationBanner(partBytes, depth + 1);
+      if (cleaned !== partBytes) changed = true;
+      outChunks.push(cleaned, trailing);
+      cursor = nextDelim;
+    }
+
+    if (!changed) return entityBytes;
+    return concatBytes(
+      split.headerBytes,
+      encoder.encode(split.separator),
+      concatBytes(...outChunks),
+    );
+  }
+
+  if (!ct.startsWith("text/html") && !ct.startsWith("text/plain")) {
+    return entityBytes;
+  }
+
+  let bodyUtf8: string;
+  let wasBase64 = false;
+  let wasQp = false;
+  if (cte === "base64") {
+    wasBase64 = true;
+    try {
+      bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
+        base64ToBytes(decoder.decode(split.bodyBytes)),
+      );
+    } catch {
+      return entityBytes;
+    }
+  } else if (cte === "quoted-printable") {
+    wasQp = true;
+    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
+      decodeQuotedPrintableBytes(split.bodyBytes),
+    );
+  } else if (cte === "7bit" || cte === "8bit" || cte === "binary") {
+    bodyUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
+  } else {
+    return entityBytes;
+  }
+
+  let updated = bodyUtf8;
+  if (ct.startsWith("text/html") && updated.includes('data-pgp-gateway-banner="1"')) {
+    updated = updated.replace(
+      /<div[^>]*data-pgp-gateway-banner="1"[^>]*>[\s\S]*?<\/div>\s*/gi,
+      "",
+    );
+  } else if (ct.startsWith("text/plain") && /\[(?:PGP|S\/MIME)[^\]]*Gateway/i.test(updated)) {
+    updated = updated.replace(
+      /^(?:>\s*)?---+
+?
+(?:>\s*)?\[(?:PGP|S\/MIME)[^
+]*
+?
+(?:(?:>\s*)?[^
+]*
+?
+){0,4}(?:>\s*)?---+
+?
+?/gim,
+      "",
+    );
+  }
+
+  if (updated === bodyUtf8) return entityBytes;
+
+  const newBodyBytes = wasBase64
+    ? encoder.encode(wrapBase6476(bytesToBase64(encoder.encode(updated))))
+    : wasQp
+      ? encoder.encode(encodeQuotedPrintable(updated))
+      : encoder.encode(updated);
+
+  return concatBytes(split.headerBytes, encoder.encode(split.separator), newBodyBytes);
+}
+
+/**
+ * Recursively extracts ASCII-armored OpenPGP public keys attached to inbound emails
+ * (such as Proton Mail's default `application/pgp-keys` `.asc` attachment).
+ */
+export function extractAttachedPgpKeysFromMime(
+  entityBytes: Uint8Array,
+  depth = 0,
+): string[] {
+  if (depth > 4) return [];
+  const split = splitRawEmailBytes(entityBytes);
+  if (!split.separator) return [];
+
+  const ctRaw = getHeaderValue(split.headerBytes, "content-type") || "";
+  const ct = ctRaw.toLowerCase();
+  const disp = (getHeaderValue(split.headerBytes, "content-disposition") || "").toLowerCase();
+  const cte = (getHeaderValue(split.headerBytes, "content-transfer-encoding") || "7bit")
+    .trim()
+    .toLowerCase();
+
+  if (ct.startsWith("multipart/")) {
+    const boundary = extractMimeBoundary(ctRaw);
+    if (!boundary) return [];
+    const { bodyBytes } = split;
+    const delim = encoder.encode(`--${boundary}`);
+    const firstDelim = indexOfBytes(bodyBytes, delim, 0);
+    if (firstDelim === -1) return [];
+
+    const keys: string[] = [];
+    let cursor = firstDelim;
+    while (cursor < bodyBytes.byteLength) {
+      let lineEnd = cursor + delim.byteLength;
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x2d &&
+        bodyBytes[lineEnd + 1] === 0x2d
+      ) {
+        break;
+      }
+      if (
+        lineEnd + 1 < bodyBytes.byteLength &&
+        bodyBytes[lineEnd] === 0x0d &&
+        bodyBytes[lineEnd + 1] === 0x0a
+      ) {
+        lineEnd += 2;
+      } else if (lineEnd < bodyBytes.byteLength && bodyBytes[lineEnd] === 0x0a) {
+        lineEnd += 1;
+      }
+
+      const partStart = lineEnd;
+      const nextDelim = indexOfBytes(bodyBytes, delim, partStart);
+      if (nextDelim === -1) break;
+
+      let partEnd = nextDelim;
+      if (
+        partEnd >= 2 &&
+        bodyBytes[partEnd - 2] === 0x0d &&
+        bodyBytes[partEnd - 1] === 0x0a
+      ) {
+        partEnd -= 2;
+      } else if (partEnd >= 1 && bodyBytes[partEnd - 1] === 0x0a) {
+        partEnd -= 1;
+      }
+
+      keys.push(...extractAttachedPgpKeysFromMime(bodyBytes.subarray(partStart, partEnd), depth + 1));
+      cursor = nextDelim;
+    }
+    return keys;
+  }
+
+  const isPgpKeyPart =
+    ct.startsWith("application/pgp-keys") ||
+    /filename\s*=\s*"?[^";
+]*\.asc"?/i.test(disp) ||
+    /name\s*=\s*"?[^";
+]*\.asc"?/i.test(ctRaw);
+  if (!isPgpKeyPart) return [];
+
+  let text: string;
+  try {
+    if (cte === "base64") {
+      text = new TextDecoder("utf-8", { fatal: false }).decode(
+        base64ToBytes(decoder.decode(split.bodyBytes)),
+      );
+    } else if (cte === "quoted-printable") {
+      text = new TextDecoder("utf-8", { fatal: false }).decode(
+        decodeQuotedPrintableBytes(split.bodyBytes),
+      );
+    } else {
+      text = new TextDecoder("utf-8", { fatal: false }).decode(split.bodyBytes);
+    }
+  } catch {
+    return [];
+  }
+
+  const match = text.match(
+    /-----BEGIN PGP PUBLIC KEY BLOCK-----[\s\S]+?-----END PGP PUBLIC KEY BLOCK-----/,
+  );
+  return match ? [match[0].trim()] : [];
 }

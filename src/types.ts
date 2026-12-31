@@ -42,6 +42,8 @@ export interface CorrespondentPolicy {
   protectSubject?: boolean;
   injectBanner?: boolean;
   verifySender?: boolean;
+  /** Optional RSA padding override for legacy S/MIME gateways ("RSA-OAEP" default, or "RSAES-PKCS1-v1_5") */
+  smimeRsaPadding?: "RSA-OAEP" | "RSAES-PKCS1-v1_5";
 }
 
 export interface ReplyTokenRecord {
@@ -55,6 +57,8 @@ export interface ReplyTokenRecord {
   recipientAlias?: string;
   /** Relay domain this token belongs to (for multi-domain setups) */
   relayDomain?: string;
+  /** Group CC peers from encrypted inbound thread so Apple Mail Reply stays encrypted to the full group */
+  groupCc?: string[];
   originalMessageId?: string;
   originalReferences?: string;
   subject?: string;
@@ -111,6 +115,8 @@ export interface Env {
   SMIME_TRUSTED_CA_PEM?: string;
   /** Optional S/MIME cipher for reencrypt_smime mode ("AES-CBC" default for max compatibility, or "AES-GCM") */
   SMIME_REENCRYPT_CIPHER?: SmimeCipher;
+  /** Optional default RSA padding for outbound S/MIME encryption ("RSA-OAEP" default, or "RSAES-PKCS1-v1_5") */
+  SMIME_RSA_PADDING?: "RSA-OAEP" | "RSAES-PKCS1-v1_5";
 
   /** Optional Bearer token protecting POST /send, /admin/kv, and authenticated GET /health diagnostics */
   OUTBOUND_API_TOKEN?: string;
@@ -196,6 +202,8 @@ export interface RecipientRouteConfig {
   privateKeySecret?: string;
   /** Optional passphrase or Wrangler Secret name for per-recipient private key */
   privateKeyPassphrase?: string;
+  /** Alias for privateKeyPassphrase when pointing to a Wrangler secret name (e.g. MEMBER_PGP_PASSPHRASE) */
+  passphraseSecret?: string;
   /** Optional per-recipient S/MIME certificate PEM */
   smimeCertPem?: string;
   /** Optional per-recipient S/MIME private key PEM (prefer smimePrivateKeySecret) */
