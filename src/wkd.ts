@@ -807,6 +807,7 @@ export interface CachedPublicKeyInfo {
   expirationDate: Date | null;
   revoked: boolean;
   wkdHashes: Set<string>;
+  wkdHashesByDomain: Map<string, Set<string>>;
 }
 
 let cachedPublicKeyInfo: CachedPublicKeyInfo | null = null;
@@ -829,10 +830,18 @@ export async function getCachedPublicKeyInfo(
   const expirationDate = exp instanceof Date ? exp : null;
   const revoked = await key.isRevoked().catch(() => false);
   const wkdHashes = new Set<string>();
+  const wkdHashesByDomain = new Map<string, Set<string>>();
   for (const uid of userIds) {
     const parsed = parseEmailAddress(uid);
     if (!parsed) continue;
-    wkdHashes.add(await computeWkdHash(parsed.localPart));
+    const h = await computeWkdHash(parsed.localPart);
+    wkdHashes.add(h);
+    let set = wkdHashesByDomain.get(parsed.domain);
+    if (!set) {
+      set = new Set<string>();
+      wkdHashesByDomain.set(parsed.domain, set);
+    }
+    set.add(h);
   }
   cachedPublicKeyInfo = {
     raw: armoredKey,
@@ -843,8 +852,30 @@ export async function getCachedPublicKeyInfo(
     expirationDate,
     revoked,
     wkdHashes,
+    wkdHashesByDomain,
   };
   return cachedPublicKeyInfo;
+}
+
+/**
+ * Builds an RFC Autocrypt-Gossip header line for encrypted group threads:
+ *   `Autocrypt-Gossip: addr=<peerEmail>; keydata=<base64>`
+ * Returns null if binary key exceeds 10 KiB.
+ */
+export function buildAutocryptGossipHeader(
+  peerEmail: string,
+  publicKeyBytes: Uint8Array,
+): string | null {
+  if (publicKeyBytes.byteLength === 0 || publicKeyBytes.byteLength > 10240) {
+    return null;
+  }
+  let binStr = "";
+  for (let i = 0; i < publicKeyBytes.byteLength; i++) {
+    binStr += String.fromCharCode(publicKeyBytes[i]);
+  }
+  const b64 = btoa(binStr);
+  const cleanAddr = parseEmailAddress(peerEmail)?.normalized ?? peerEmail.trim().toLowerCase();
+  return `Autocrypt-Gossip: addr=${cleanAddr}; keydata=${b64}`;
 }
 
 /**
@@ -945,7 +976,12 @@ export async function handleWkdServerRequest(
   if (env.PGP_PUBLIC_KEY) {
     try {
       const info = await getCachedPublicKeyInfo(env.PGP_PUBLIC_KEY);
-      if (info.wkdHashes.has(requestedHash)) {
+      const domainHashes = info.wkdHashesByDomain.get(requestedDomain);
+      const isMultiDomain = Boolean(env.RELAY_DOMAINS_JSON);
+      const hashMatched = isMultiDomain
+        ? Boolean(domainHashes?.has(requestedHash))
+        : Boolean(domainHashes?.has(requestedHash) || info.wkdHashes.has(requestedHash));
+      if (hashMatched) {
         return new Response(
           info.binary.buffer.slice(
             info.binary.byteOffset,

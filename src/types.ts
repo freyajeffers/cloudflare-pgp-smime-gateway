@@ -25,13 +25,36 @@ export type KeyDiscoveryMethod =
   | "smime_kv_cache"
   | "dane_smimea";
 
+export interface RelayDomainConfig {
+  /** Default From address for this relay domain (e.g. me@pgp.family.example) */
+  relayFrom: string;
+  /** Target domain for dynamic inbound forwarding (e.g. family.example) */
+  inboundTargetDomain?: string;
+  /** Fallback destination inbox for this relay domain (e.g. owner@family.example) */
+  defaultDestination: string;
+  /** Optional comma-separated or array list of allowed outbound senders for this domain */
+  allowedSenders?: string[];
+}
+
+export interface CorrespondentPolicy {
+  outboundProtocol?: OutboundProtocolPreference;
+  requireEncryption?: boolean;
+  protectSubject?: boolean;
+  injectBanner?: boolean;
+  verifySender?: boolean;
+}
+
 export interface ReplyTokenRecord {
   targetTo: string;
   senderDisplayName?: string;
   /** Protocol used by the external correspondent so replies auto-match ("pgp" | "smime") */
   preferredProtocol?: CryptoProtocol;
-  /** Optional mailbox owner base address for multi-user token scoping */
+  /** Mailbox owner base address for multi-user token scoping */
   ownerRoute?: string;
+  /** Preserved +tag alias (e.g. me+bank@pgp.example.com) so replies keep originating from it */
+  recipientAlias?: string;
+  /** Relay domain this token belongs to (for multi-domain setups) */
+  relayDomain?: string;
   originalMessageId?: string;
   originalReferences?: string;
   subject?: string;
@@ -53,11 +76,13 @@ export interface TofuDriftInfo {
 }
 
 export interface Env {
-  /** Optional KV namespace for per-recipient routing configs, short reply tokens, S/MIME cert cache, TOFU, and key discovery caching */
+  /** Optional KV namespace for per-recipient routing configs, policies, short reply tokens, S/MIME cert cache, TOFU, and key caching */
   PGP_ROUTING_KV?: KVNamespace;
 
   /** Resend API key (used as SMTP password for smtp.resend.com:465) */
   RESEND_API_KEY: string;
+  /** Optional Resend Webhook Signing Secret (`whsec_...`) for POST /webhooks/resend Svix HMAC verification */
+  RESEND_WEBHOOK_SECRET?: string;
   /** Optional custom Resend SMTP host (defaults to smtp.resend.com) */
   RESEND_SMTP_HOST?: string;
   /** Optional custom Resend SMTP port (defaults to 465 implicit TLS) */
@@ -69,11 +94,19 @@ export interface Env {
   PGP_PRIVATE_KEY: string;
   /** Optional passphrase for PGP_PRIVATE_KEY */
   PGP_PRIVATE_KEY_PASSPHRASE?: string;
+  /** Optional previous OpenPGP private key tried on inbound decryption mismatch for zero-downtime key rotation */
+  PGP_PRIVATE_KEY_PREV?: string;
+  /** Optional passphrase for PGP_PRIVATE_KEY_PREV */
+  PGP_PRIVATE_KEY_PREV_PASSPHRASE?: string;
 
   /** Optional S/MIME X.509 certificate PEM (leaf cert first, followed by optional intermediate chain certs) */
   SMIME_CERT_PEM?: string;
   /** Optional S/MIME PKCS#8 private key PEM (-----BEGIN PRIVATE KEY-----) */
   SMIME_PRIVATE_KEY_PEM?: string;
+  /** Optional previous S/MIME certificate PEM for zero-downtime cert rotation */
+  SMIME_CERT_PEM_PREV?: string;
+  /** Optional previous S/MIME PKCS#8 private key PEM tried on inbound S/MIME decryption mismatch */
+  SMIME_PRIVATE_KEY_PEM_PREV?: string;
   /** Optional trusted CA certificate bundle PEM for strict S/MIME chain validation */
   SMIME_TRUSTED_CA_PEM?: string;
   /** Optional S/MIME cipher for reencrypt_smime mode ("AES-CBC" default for max compatibility, or "AES-GCM") */
@@ -82,10 +115,12 @@ export interface Env {
   /** Optional Bearer token protecting POST /send, /admin/kv, and authenticated GET /health diagnostics */
   OUTBOUND_API_TOKEN?: string;
 
-  /** Domain/subdomain routed to this Email Worker (e.g. pgp.example.com) */
+  /** Primary domain/subdomain routed to this Email Worker (e.g. pgp.example.com) */
   RELAY_DOMAIN: string;
-  /** Envelope and MIME From address on a domain verified in Resend (e.g. me@pgp.example.com) */
+  /** Primary envelope and MIME From address on a domain verified in Resend (e.g. me@pgp.example.com) */
   RELAY_FROM: string;
+  /** Optional JSON map of multiple relay domains (`Record<string, RelayDomainConfig>`) served by this single Worker */
+  RELAY_DOMAINS_JSON?: string;
   /** Target domain for dynamic inbound forwarding (e.g. example.com) */
   INBOUND_TARGET_DOMAIN?: string;
   /** Fallback destination address for inbound mail (e.g. me@example.com) */
@@ -108,13 +143,7 @@ export interface Env {
   INJECT_VERIFICATION_BANNER?: string;
   /** When "true" (default), rewrites inbound From/Reply-To so hitting Reply in Apple Mail auto-routes outbound */
   REWRITE_REPLY_ADDRESS?: string;
-  /**
-   * Reply address format when REWRITE_REPLY_ADDRESS="true":
-   *   - "auto" (default): uses short KV token `r+<token>@<RELAY_DOMAIN>` when PGP_ROUTING_KV is bound,
-   *     otherwise falls back to stateless `out+<local>=<domain>@<RELAY_DOMAIN>`
-   *   - "short_token": forces `r+<token>@<RELAY_DOMAIN>` (requires PGP_ROUTING_KV)
-   *   - "encoded_out": forces stateless `out+<local>=<domain>@<RELAY_DOMAIN>`
-   */
+  /** Reply address format: "auto" (default), "short_token", or "encoded_out" */
   REPLY_ADDRESS_STYLE?: ReplyAddressStyle;
   /** TTL in seconds for short KV reply tokens (default: 7776000 = 90 days) */
   REPLY_TOKEN_TTL_SECONDS?: string;
@@ -134,12 +163,11 @@ export interface Env {
   NEGATIVE_CACHE_TTL_SECONDS?: string;
   /** When "true" (default), emits RFC Autocrypt Level 1 header on outbound OpenPGP mail */
   EMIT_AUTOCRYPT_HEADER?: string;
+  /** When "true" (default), emits Autocrypt-Gossip headers inside encrypted group mail */
+  EMIT_AUTOCRYPT_GOSSIP?: string;
   /** When "true" (default), sends a loop-safe metadata-only DSN to DEFAULT_DESTINATION on permanent outbound failures */
   SEND_OWNER_DSN_ON_FAILURE?: string;
-  /**
-   * Comma-separated OpenPGP key discovery waterfall order.
-   * Supported: wkd, dane, keys_openpgp_org, mailvelope, proton_hkp, ubuntu_hkp, autocrypt_cache
-   */
+  /** Comma-separated OpenPGP key discovery waterfall order */
   KEY_DISCOVERY_ORDER?: string;
   /** When "true" (default), requires DNSSEC AD=true for DANE OPENPGPKEY (RFC 7929) & DANE SMIMEA (RFC 8162) records */
   DANE_REQUIRE_DNSSEC?: string;
@@ -147,19 +175,35 @@ export interface Env {
   ALLOWED_OUTBOUND_SENDERS?: string;
   /** When "true" (default), requires dmarc=pass (or spf=pass + dkim=pass) on outbound email triggers */
   REQUIRE_OUTBOUND_AUTH?: string;
+  /** Optional dynamic secret bindings for multi-user onboarding (e.g. MEMBER_PGP_PRIVATE_KEY) */
+  [dynamicSecret: string]: unknown;
 }
 
 export interface RecipientRouteConfig {
-  /** Destination inbox on your domain (e.g. me@example.com) */
+  /** Destination inbox on your domain (e.g. me@example.com or member@family.example) */
   destination: string;
+  /** Outbound From address for this user (e.g. member@pgp.family.example) */
+  relayFrom?: string;
+  /** Preserve +tag subaddresses when forwarding to destination (default: true) */
+  preserveSubaddress?: boolean;
   /** Override global INBOUND_MODE per recipient ("decrypt_to_plaintext" | "retain_encryption" | "reencrypt_smime") */
   inboundMode?: InboundMode;
   /** Optional per-recipient armored public key (for WKD serving & retain_encryption mode) */
   publicKeyArmored?: string;
-  /** Optional per-recipient armored private key (overrides env.PGP_PRIVATE_KEY for decryption) */
+  /** Optional per-recipient armored private key (prefer privateKeySecret for Wrangler Secrets hygiene) */
   privateKeyArmored?: string;
-  /** Optional passphrase for per-recipient private key */
+  /** Optional Wrangler Secret name holding this user's OpenPGP private key (e.g. "MEMBER_PGP_PRIVATE_KEY") */
+  privateKeySecret?: string;
+  /** Optional passphrase or Wrangler Secret name for per-recipient private key */
   privateKeyPassphrase?: string;
+  /** Optional per-recipient S/MIME certificate PEM */
+  smimeCertPem?: string;
+  /** Optional per-recipient S/MIME private key PEM (prefer smimePrivateKeySecret) */
+  smimePrivateKeyPem?: string;
+  /** Optional Wrangler Secret name holding this user's S/MIME private key PEM (e.g. "MEMBER_SMIME_PRIVATE_KEY_PEM") */
+  smimePrivateKeySecret?: string;
+  /** Optional list of authorized outbound sender addresses for this user */
+  allowedSenders?: string[];
   /** Override PROTECT_SUBJECT per recipient when retain_encryption encrypts plaintext mail */
   protectSubject?: boolean;
   /** Override INJECT_VERIFICATION_BANNER per recipient */
@@ -244,4 +288,12 @@ export interface OutboundSendRequest {
   inReplyTo?: string;
   references?: string;
   replyTo?: string;
+  /** Internal: optional resolved per-user signing identity for household multi-user sends */
+  senderIdentity?: {
+    pgpPublicKeyArmored?: string;
+    pgpPrivateKeyArmored?: string;
+    pgpPrivateKeyPassphrase?: string;
+    smimeCertPem?: string;
+    smimePrivateKeyPem?: string;
+  };
 }
