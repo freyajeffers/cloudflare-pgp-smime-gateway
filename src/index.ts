@@ -125,7 +125,7 @@ async function recordMetadataDlq(
     .catch(() => {});
 }
 
-const ALLOWED_ROUTE_SECRET_PATTERN = /^(?:PGP|SMIME)_[A-Z0-9_]{2,64}$/;
+const ALLOWED_ROUTE_SECRET_PATTERN = /^(?:[A-Z0-9]{1,24}_)?(?:PGP|SMIME)_[A-Z0-9_]{2,64}$/;
 const RESERVED_CORE_SECRET_NAMES = new Set([
   "OUTBOUND_API_TOKEN",
   "RESEND_API_KEY",
@@ -222,7 +222,7 @@ async function sendOwnerFailureDsn(params: {
   const rawDsn = wrapEntityWithRfc5322Headers({
     fromHeader: `PGP Gateway <${dsnFrom}>`,
     toHeader: dest,
-    subjectHeader: `[PGP-GW FAIL] ${params.reason.slice(0, 60)} — ${params.originalSubject.slice(0, 60)}`,
+    subjectHeader: `[PGP-GW FAIL] ${sanitizeHeaderValue(params.reason).slice(0, 60)} — ${sanitizeHeaderValue(params.originalSubject).slice(0, 60)}`,
     dateHeader: new Date().toUTCString(),
     messageIdHeader: generateMessageId(relayDomain),
     inReplyTo: params.originalMessageId || undefined,
@@ -448,7 +448,8 @@ export async function runScheduledExpiryCheck(
     if (daysRemaining === null || daysRemaining > 30) return;
     const tier =
       daysRemaining <= 0 ? "expired" : daysRemaining <= 7 ? "crit_7d" : "warn_30d";
-    const dedupKey = `__ops:alert:${kind}:${idLabel.slice(0, 16)}:${tier}`;
+    const idHash = (await sha256Hex(idLabel)).slice(0, 16);
+    const dedupKey = `__ops:alert:${kind}:${idHash}:${tier}`;
     if (env.PGP_ROUTING_KV) {
       const already = await env.PGP_ROUTING_KV.get(dedupKey).catch(() => null);
       if (already) return;
@@ -623,7 +624,14 @@ async function timingSafeEqualString(a: string, b: string): Promise<boolean> {
 export function hasPassingOutboundAuth(headers: Headers): boolean {
   const raw = headers.get("authentication-results") || "";
   if (!raw.trim()) return false;
-  const entries = raw
+  // Strip RFC 5322 quoted strings and (possibly nested) parenthesized comments before splitting entries
+  let stripped = raw.replace(/"(?:\\.|[^"\\])*"/g, '""');
+  for (let i = 0; i < 4 && stripped.includes("("); i++) {
+    const next = stripped.replace(/\([^()]*\)/g, " ");
+    if (next === stripped) break;
+    stripped = next;
+  }
+  const entries = stripped
     .split(/,(?=\s*[a-z0-9.-]+\s*;)/i)
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
@@ -632,9 +640,10 @@ export function hasPassingOutboundAuth(headers: Headers): boolean {
     /^(?:[a-z0-9-]+\.)*cloudflare\.(?:net|com)\s*;/.test(e),
   );
   // Fail closed if no Cloudflare-authored Authentication-Results entry is present
+  if (cfEntries.length === 0) return false;
+  // Fail closed if any Cloudflare-authored entry reports DMARC failure
+  if (cfEntries.some((e) => /\bdmarc=fail\b/.test(e))) return false;
   const authoritative = cfEntries[0];
-  if (!authoritative) return false;
-  if (/\bdmarc=fail\b/.test(authoritative)) return false;
   if (/\bdmarc=pass\b/.test(authoritative)) return true;
   if (/\bspf=pass\b/.test(authoritative) && /\bdkim=pass\b/.test(authoritative)) {
     return true;
@@ -779,9 +788,7 @@ export async function parseOutboundEmailTrigger(
     const isOwner =
       senderRouteEmail === expectedOwner ||
       (senderRoute?.relayFrom && senderRoute.relayFrom.toLowerCase() === expectedOwner) ||
-      (!senderRoute &&
-        (domainCfg.relayFrom.toLowerCase() === expectedOwner ||
-          env.RELAY_FROM.toLowerCase() === expectedOwner));
+      (!senderRoute && domainCfg.relayFrom.toLowerCase() === expectedOwner);
     if (!isOwner) {
       return {
         targetTo,
@@ -936,8 +943,13 @@ export async function processOutboundEmail(
     .map((a) => sanitizeHeaderValue(a))
     .filter(Boolean);
   const allRecipients: string[] = [];
+  const seenNormalizedRcpts = new Set<string>();
   for (const r of [...toList, ...ccList]) {
-    if (!allRecipients.includes(r)) allRecipients.push(r);
+    const norm = parseEmailAddress(r)?.normalized ?? r.toLowerCase();
+    if (!seenNormalizedRcpts.has(norm)) {
+      seenNormalizedRcpts.add(norm);
+      allRecipients.push(r);
+    }
   }
   const msgIdDomain = parseEmailAddress(fromAddress)?.domain || env.RELAY_DOMAIN;
   const sharedMessageId = req.messageId || generateMessageId(msgIdDomain);
@@ -968,10 +980,11 @@ export async function processOutboundEmail(
       );
       for (const { rcpt, res } of peerLookups) {
         if (res) {
-          preDiscoveredPgp.set(rcpt.toLowerCase(), res);
+          const normRcpt = parseEmailAddress(rcpt)?.normalized ?? rcpt.toLowerCase();
+          preDiscoveredPgp.set(normRcpt, res);
           if (res.status === "found" && res.publicKeyBytes) {
-            const hdr = buildAutocryptGossipHeader(rcpt, res.publicKeyBytes);
-            if (hdr) gossipHeadersByPeer.set(rcpt.toLowerCase(), hdr);
+            const hdr = buildAutocryptGossipHeader(normRcpt, res.publicKeyBytes);
+            if (hdr) gossipHeadersByPeer.set(normRcpt, hdr);
           }
         }
       }
@@ -985,8 +998,10 @@ export async function processOutboundEmail(
       messageId: string;
     } | null = null;
     for (const singleRcpt of allRecipients) {
+      const normSingle =
+        parseEmailAddress(singleRcpt)?.normalized ?? singleRcpt.toLowerCase();
       const peerGossip = Array.from(gossipHeadersByPeer.entries())
-        .filter(([addr]) => addr !== singleRcpt.toLowerCase())
+        .filter(([addr]) => addr !== normSingle)
         .map(([, hdr]) => hdr);
       lastRes = await processSingleRecipientOutbound(
         {
@@ -1000,7 +1015,7 @@ export async function processOutboundEmail(
         env,
         deps,
         peerGossip,
-        preDiscoveredPgp.get(singleRcpt.toLowerCase()),
+        preDiscoveredPgp.get(normSingle),
       );
     }
     return lastRes!;
@@ -1989,11 +2004,16 @@ export async function handleEmailEvent(
       const errText =
         primarySmimeErr instanceof Error ? primarySmimeErr.message : String(primarySmimeErr);
       const isDecryptErr = /decrypt|EnvelopedData|recipient|key/i.test(errText);
+      const hasCustomSmimeRoute = Boolean(
+        route.smimePrivateKeySecret || route.smimeCertPem,
+      );
       const prevSmimeKeyPem =
         getEnvStringSecret(env, route.smimePrivateKeyPrevSecret) ||
-        env.SMIME_PRIVATE_KEY_PEM_PREV;
+        (!hasCustomSmimeRoute ? env.SMIME_PRIVATE_KEY_PEM_PREV : undefined);
       const prevSmimeCertPem =
-        route.smimeCertPemPrev || env.SMIME_CERT_PEM_PREV || routeSmimeCertPem;
+        route.smimeCertPemPrev ||
+        (!hasCustomSmimeRoute ? env.SMIME_CERT_PEM_PREV : undefined) ||
+        routeSmimeCertPem;
       // Zero-downtime dual-key rotation: retry once with previous S/MIME key on decryption errors
       if (isDecryptErr && prevSmimeKeyPem && prevSmimeCertPem) {
         const prevCerts = parsePemCertificates(prevSmimeCertPem);
@@ -2062,12 +2082,15 @@ export async function handleEmailEvent(
       const errText =
         primaryPgpErr instanceof Error ? primaryPgpErr.message : String(primaryPgpErr);
       const isDecryptErr = /decrypt|session key|secret key|decryption/i.test(errText);
+      const hasCustomPgpRoute = Boolean(
+        route.privateKeySecret || route.privateKeyArmored,
+      );
       const prevPgpKeyArmored =
         getEnvStringSecret(env, route.privateKeyPrevSecret) ||
-        env.PGP_PRIVATE_KEY_PREV;
+        (!hasCustomPgpRoute ? env.PGP_PRIVATE_KEY_PREV : undefined);
       const prevPgpPass =
         getEnvStringSecret(env, route.passphrasePrevSecret) ??
-        env.PGP_PRIVATE_KEY_PREV_PASSPHRASE;
+        (!hasCustomPgpRoute ? env.PGP_PRIVATE_KEY_PREV_PASSPHRASE : undefined);
       // Zero-downtime dual-key rotation: retry once with previous OpenPGP key on decryption errors
       if (isDecryptErr && prevPgpKeyArmored) {
         const prevKey = await loadPrivateKey(prevPgpKeyArmored, prevPgpPass);
@@ -2668,7 +2691,7 @@ export default {
           ok: authedHealthy,
           status: authedHealthy ? "ok" : "degraded",
           service: "pgp-email-router",
-          version: "v10.0",
+          version: "1.1.0",
           relayDomain: env.RELAY_DOMAIN,
           inboundMode: env.INBOUND_MODE || "decrypt_to_plaintext",
           outboundTransport: "resend-smtps",
@@ -2710,6 +2733,7 @@ export default {
       let body: OutboundSendRequest;
       try {
         body = (await request.json()) as OutboundSendRequest;
+        delete (body as Partial<OutboundSendRequest>).rawMimeEntityBytes;
       } catch {
         return Response.json({ error: "Invalid JSON body" }, { status: 400 });
       }
@@ -2796,6 +2820,14 @@ export default {
       // GET /admin/kv?prefix=reply: -> list active keys
       if (request.method === "GET" && !subPath) {
         const prefix = url.searchParams.get("prefix") || undefined;
+        if (
+          prefix &&
+          !ALLOWED_KV_PREFIXES.some(
+            (pfx) => prefix.startsWith(pfx) || pfx.startsWith(prefix),
+          )
+        ) {
+          return Response.json({ error: "Unsupported KV list prefix" }, { status: 400 });
+        }
         const listed = await env.PGP_ROUTING_KV.list({ prefix, limit: 100 });
         return Response.json({
           ok: true,
@@ -2931,6 +2963,31 @@ export default {
                 { error: `Invalid or reserved secret name in route config: ${sf}` },
                 { status: 400 },
               );
+            }
+          }
+          if (routeCfg.publicKeyArmored) {
+            try {
+              await openpgp.readKey({ armoredKey: routeCfg.publicKeyArmored });
+            } catch {
+              return Response.json(
+                { error: "Invalid OpenPGP publicKeyArmored in route config" },
+                { status: 400 },
+              );
+            }
+          }
+          for (const pemField of ["smimeCertPem", "smimeCertPemPrev"] as const) {
+            const pemVal = routeCfg[pemField];
+            if (pemVal) {
+              try {
+                if (parsePemCertificates(pemVal).length === 0) {
+                  throw new Error("No PEM certificate found");
+                }
+              } catch {
+                return Response.json(
+                  { error: `Invalid ${pemField} in route config` },
+                  { status: 400 },
+                );
+              }
             }
           }
           await env.PGP_ROUTING_KV.put(`route:${email}`, JSON.stringify(routeCfg));
