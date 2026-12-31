@@ -204,6 +204,14 @@ export interface RecipientRouteConfig {
   privateKeyPassphrase?: string;
   /** Alias for privateKeyPassphrase when pointing to a Wrangler secret name (e.g. MEMBER_PGP_PASSPHRASE) */
   passphraseSecret?: string;
+  /** Optional Wrangler secret name for previous OpenPGP private key during per-user key rotation */
+  privateKeyPrevSecret?: string;
+  /** Optional Wrangler secret name for previous OpenPGP private key passphrase */
+  passphrasePrevSecret?: string;
+  /** Optional Wrangler secret name for previous S/MIME PKCS#8 private key during per-user cert rotation */
+  smimePrivateKeyPrevSecret?: string;
+  /** Optional previous S/MIME certificate PEM for per-user cert rotation */
+  smimeCertPemPrev?: string;
   /** Optional per-recipient S/MIME certificate PEM */
   smimeCertPem?: string;
   /** Optional per-recipient S/MIME private key PEM (prefer smimePrivateKeySecret) */
@@ -263,6 +271,8 @@ export interface OutboundAttachmentInput {
   /** Base64-encoded binary content */
   contentBase64: string;
   disposition?: "attachment" | "inline";
+  /** Optional Content-ID (without angle brackets) for inline multipart/related HTML images */
+  contentId?: string;
 }
 
 export interface OutboundSendRequest {
@@ -279,6 +289,8 @@ export interface OutboundSendRequest {
   attachments?: OutboundAttachmentInput[];
   /** Optional raw RFC 5322 MIME entity (base64) to sign/encrypt directly (binary-safe) */
   rawMimeEntityBase64?: string;
+  /** In-process binary MIME entity bytes (avoids UTF-16 base64 string duplication in 128 MB Workers isolates) */
+  rawMimeEntityBytes?: Uint8Array;
   /** Optional caller-supplied armored OpenPGP public key to bypass key discovery */
   recipientPublicKeyArmored?: string;
   /** Optional caller-supplied X.509 S/MIME certificate PEM to bypass DANE SMIMEA/KV discovery */

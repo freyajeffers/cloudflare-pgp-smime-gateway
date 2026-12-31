@@ -267,8 +267,14 @@ function parseSmimeaRdata(rdata: string): Uint8Array | null {
       }
     }
   }
-  // RFC 8162: selector=0 (Full Cert) and matchingType=0 (Full DER)
-  if (!raw || raw.byteLength <= 3 || raw[1] !== 0 || raw[2] !== 0) {
+  // RFC 8162: usage 1 (DANE-TA/PKIX-EE) or 3 (DANE-EE), selector=0 (Full Cert), matchingType=0 (Full DER)
+  if (
+    !raw ||
+    raw.byteLength <= 3 ||
+    (raw[0] !== 1 && raw[0] !== 3) ||
+    raw[1] !== 0 ||
+    raw[2] !== 0
+  ) {
     return null;
   }
   return raw.subarray(3);
@@ -289,8 +295,10 @@ export function isCertificateCurrentlyValid(
   try {
     const nb = cert.notBefore?.value;
     const na = cert.notAfter?.value;
-    if (nb instanceof Date && now.getTime() < nb.getTime()) return false;
-    if (na instanceof Date && now.getTime() > na.getTime()) return false;
+    if (!(nb instanceof Date) || !(na instanceof Date)) return false;
+    if (Number.isNaN(nb.getTime()) || Number.isNaN(na.getTime())) return false;
+    const nowMs = now.getTime();
+    if (nowMs < nb.getTime() || nowMs > na.getTime()) return false;
     return true;
   } catch {
     return false;
@@ -306,22 +314,58 @@ export function isCertificateCurrentlyValid(
  * Returns true if KeyUsage is absent (per RFC 5280), or if keyEncipherment (bit 2, 0x20)
  * or keyAgreement (bit 4, 0x08) is set. Rejects digitalSignature-only enterprise signing certs.
  */
+const OID_EXT_KEY_USAGE = "2.5.29.37";
+const OID_EKU_EMAIL_PROTECTION = "1.3.6.1.5.5.7.3.4";
+const OID_EKU_ANY = "2.5.29.37.0";
+
 export function certSupportsEncryption(cert: pkijs.Certificate): boolean {
+  // 1. Check ExtendedKeyUsage (OID 2.5.29.37) if present: must include id-kp-emailProtection or anyExtendedKeyUsage
+  const ekuExt = cert.extensions?.find((ext) => ext.extnID === OID_EXT_KEY_USAGE);
+  if (ekuExt) {
+    try {
+      const ekuParsed = ekuExt.parsedValue as pkijs.ExtKeyUsage | undefined;
+      const keyPurposes = ekuParsed?.keyPurposes;
+      if (Array.isArray(keyPurposes) && keyPurposes.length > 0) {
+        const allowsEmail =
+          keyPurposes.includes(OID_EKU_EMAIL_PROTECTION) ||
+          keyPurposes.includes(OID_EKU_ANY);
+        if (!allowsEmail) return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  // 2. Check KeyUsage (OID 2.5.29.15) if present: require keyEncipherment (bit 2, 0x20) or keyAgreement (bit 4, 0x08)
   const kuExt = cert.extensions?.find((ext) => ext.extnID === "2.5.29.15");
   if (!kuExt) return true;
   try {
-    const parsed = kuExt.parsedValue;
-    const rawBits =
-      parsed instanceof asn1js.BitString
-        ? new Uint8Array(parsed.valueBlock.valueHexView)
-        : undefined;
-    if (!rawBits || rawBits.byteLength === 0) return true;
-    const firstByte = rawBits[0];
+    let bitStr: asn1js.BitString | undefined;
+    if (kuExt.parsedValue instanceof asn1js.BitString) {
+      bitStr = kuExt.parsedValue;
+    } else if (kuExt.extnValue) {
+      const rawOctets = kuExt.extnValue.valueBlock.valueHexView;
+      const decoded = asn1js.fromBER(
+        rawOctets.buffer.slice(rawOctets.byteOffset, rawOctets.byteOffset + rawOctets.byteLength),
+      );
+      if (decoded.offset !== -1 && decoded.result instanceof asn1js.BitString) {
+        bitStr = decoded.result;
+      }
+    }
+    if (!bitStr) return false;
+    const rawBits = new Uint8Array(bitStr.valueBlock.valueHexView);
+    if (rawBits.byteLength === 0) return false;
+    let firstByte = rawBits[0];
+    // Mask off unused trailing bits when the bitstring is a single byte
+    if (rawBits.byteLength === 1 && bitStr.valueBlock.unusedBits > 0) {
+      const mask = (0xff << bitStr.valueBlock.unusedBits) & 0xff;
+      firstByte &= mask;
+    }
     // RFC 5280 KeyUsage bit positions in MSB-first bitstring:
     // bit 0 (0x80): digitalSignature, bit 2 (0x20): keyEncipherment, bit 4 (0x08): keyAgreement
     return (firstByte & 0x20) !== 0 || (firstByte & 0x08) !== 0;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -333,7 +377,12 @@ let cachedSmimeIdentity: {
   certPem: string;
   keyPem?: string;
   certs: pkijs.Certificate[];
-  pkcs8?: Uint8Array;
+  pkcs8?: ArrayBuffer;
+} | null = null;
+
+let cachedTrustedCaEntry: {
+  pem: string;
+  certs: pkijs.Certificate[];
 } | null = null;
 
 /**
@@ -342,7 +391,7 @@ let cachedSmimeIdentity: {
 export function getCachedSmimeIdentity(
   certPem: string,
   keyPem?: string,
-): { certs: pkijs.Certificate[]; pkcs8?: Uint8Array } {
+): { certs: pkijs.Certificate[]; pkcs8?: ArrayBuffer } {
   if (
     cachedSmimeIdentity &&
     cachedSmimeIdentity.certPem === certPem &&
@@ -357,6 +406,19 @@ export function getCachedSmimeIdentity(
   const pkcs8 = keyPem ? parsePkcs8PrivateKeyPem(keyPem) : undefined;
   cachedSmimeIdentity = { certPem, keyPem, certs, pkcs8 };
   return { certs, pkcs8 };
+}
+
+/**
+ * Isolate-level memoized parser for static SMIME_TRUSTED_CA_PEM bundles.
+ */
+export function getCachedTrustedCaCerts(pem?: string): pkijs.Certificate[] | undefined {
+  if (!pem || !pem.trim()) return undefined;
+  if (cachedTrustedCaEntry && cachedTrustedCaEntry.pem === pem) {
+    return cachedTrustedCaEntry.certs;
+  }
+  const certs = parsePemCertificates(pem);
+  cachedTrustedCaEntry = { pem, certs };
+  return certs.length > 0 ? certs : undefined;
 }
 
 export async function discoverSmimeCertificate(
@@ -383,7 +445,11 @@ export async function discoverSmimeCertificate(
       const cachedPem = await options.kv.get(`smime-cert:${parsed.normalized}`);
       if (cachedPem) {
         const certs = parsePemCertificates(cachedPem);
-        if (certs.length > 0 && isCertificateCurrentlyValid(certs[0])) {
+        if (
+          certs.length > 0 &&
+          isCertificateCurrentlyValid(certs[0]) &&
+          certSupportsEncryption(certs[0])
+        ) {
           return {
             status: "found",
             method: "smime_kv_cache",
@@ -424,14 +490,21 @@ export async function discoverSmimeCertificate(
     }).finally(() => clearTimeout(timer));
 
     if (!res.ok) {
-      await recordNegativeMiss();
+      // Do not negative-cache transient 429/5xx DoH outages
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        await recordNegativeMiss();
+      }
       return { status: "not_found" };
     }
     const json = (await res.json()) as {
       Status?: number;
       AD?: boolean;
-      Answer?: Array<{ type?: number; data?: string }>;
+      Answer?: Array<{ type?: number; data?: string; TTL?: number }>;
     };
+    if (json.Status === 2) {
+      // SERVFAIL is transient; do not negative-cache
+      return { status: "not_found" };
+    }
     if (json.Status !== 0 || !Array.isArray(json.Answer)) {
       await recordNegativeMiss();
       return { status: "not_found" };
@@ -448,12 +521,24 @@ export async function discoverSmimeCertificate(
       try {
         const cert = pkijs.Certificate.fromBER(toArrayBuffer(certDer));
         if (!isCertificateCurrentlyValid(cert)) continue;
+        if (!certSupportsEncryption(cert)) continue;
+        const certEmails = extractCertificateEmails(cert);
+        if (certEmails.length > 0 && !certEmails.includes(parsed.normalized)) {
+          continue;
+        }
         if (options.kv) {
+          const dnsTtl = typeof ans.TTL === "number" && ans.TTL >= 60 ? ans.TTL : 86400;
+          const remainingCertSecs = Math.max(
+            60,
+            Math.floor((cert.notAfter.value.getTime() - Date.now()) / 1000),
+          );
+          const cacheTtl = Math.max(60, Math.min(86400 * 7, dnsTtl, remainingCertSecs));
           await options.kv
             .put(`smime-cert:${parsed.normalized}`, certToPem(cert), {
-              expirationTtl: 86400 * 7,
+              expirationTtl: cacheTtl,
             })
             .catch(() => {});
+          await options.kv.delete(missKey).catch(() => {});
         }
         return { status: "found", method: "dane_smimea", certificate: cert };
       } catch {
@@ -587,12 +672,27 @@ export async function encryptSmimeEnveloped(params: {
     }
   };
 
+  if (!isCertificateCurrentlyValid(params.recipientCert)) {
+    throw new Error("Recipient S/MIME certificate is expired or not yet valid");
+  }
+  if (!certSupportsEncryption(params.recipientCert)) {
+    throw new Error("Recipient S/MIME certificate KeyUsage/EKU does not permit encryption");
+  }
   addCert(params.recipientCert);
   if (params.senderCert) {
-    addCert(params.senderCert);
+    const recipThumb = await getCertificateThumbprintSha256(params.recipientCert);
+    const senderThumb = await getCertificateThumbprintSha256(params.senderCert);
+    if (
+      senderThumb !== recipThumb &&
+      isCertificateCurrentlyValid(params.senderCert) &&
+      certSupportsEncryption(params.senderCert)
+    ) {
+      addCert(params.senderCert);
+    }
   }
 
-  const cipherName = params.cipher ?? "AES-CBC";
+  // Enforce AES-256-CBC for RFC 5652 EnvelopedData (AES-GCM requires AuthEnvelopedData OID 1.2.840.113549.1.9.16.1.23)
+  const cipherName = "AES-CBC";
   await enveloped.encrypt(
     { name: cipherName, length: 256 } as AesKeyGenParams,
     toArrayBuffer(params.payloadBytes),
@@ -821,17 +921,32 @@ async function verifyCmsSignedData(params: {
           : undefined;
 
       if (!certToCache && signedData.certificates) {
-        for (const candidate of signedData.certificates) {
-          if (candidate instanceof pkijs.Certificate) {
-            const candEmails = extractCertificateEmails(candidate);
-            if (
-              candEmails.includes(normalizedSender) &&
-              isCertificateCurrentlyValid(candidate) &&
-              certSupportsEncryption(candidate)
-            ) {
-              certToCache = candidate;
-              break;
+        const intermediateCerts = signedData.certificates.filter(
+          (c): c is pkijs.Certificate => c instanceof pkijs.Certificate,
+        );
+        for (const candidate of intermediateCerts) {
+          const candEmails = extractCertificateEmails(candidate);
+          if (
+            candEmails.includes(normalizedSender) &&
+            isCertificateCurrentlyValid(candidate) &&
+            certSupportsEncryption(candidate)
+          ) {
+            if (checkChain && params.trustedCaCerts && params.trustedCaCerts.length > 0) {
+              try {
+                const chainEngine = new pkijs.CertificateChainValidationEngine({
+                  trustedCerts: params.trustedCaCerts,
+                  certs: [candidate, ...intermediateCerts.filter((c) => c !== candidate)],
+                });
+                const chainResult = await chainEngine.verify();
+                if (!chainResult.result) {
+                  continue;
+                }
+              } catch {
+                continue;
+              }
             }
+            certToCache = candidate;
+            break;
           }
         }
       }
@@ -1101,6 +1216,23 @@ export async function decryptAndVerifyInboundSmime(params: {
       },
       plaintextEntityBytes: innerBytes,
       restoredSubject: innerSubject,
+    };
+  }
+
+  if (
+    kind === "compressed" ||
+    contentInfo.contentType === "1.2.840.113549.1.9.16.1.9"
+  ) {
+    return {
+      decrypted: false,
+      mode: "passthrough",
+      protocol: "smime",
+      verification: {
+        status: "error",
+        signerEmail: params.senderEmail,
+        wkdMethod: "smime_cms",
+        detail: "S/MIME CMS CompressedData (RFC 3274) is not supported; passing through original payload",
+      },
     };
   }
 

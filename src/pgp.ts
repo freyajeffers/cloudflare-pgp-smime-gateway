@@ -124,6 +124,26 @@ async function resolveSenderVerificationKey(params: {
  * Verifies an unencrypted inbound email's PGP signature (RFC 3156 `multipart/signed`
  * or inline cleartext `-----BEGIN PGP SIGNED MESSAGE-----`) using WKD key discovery.
  */
+
+async function verifyAnyOpenPgpSignature(
+  signatures: Array<{ verified: Promise<boolean>; keyID?: { toHex(): string } }>,
+): Promise<{ valid: boolean; reason?: string }> {
+  if (!signatures || signatures.length === 0) {
+    return { valid: false, reason: "No OpenPGP signatures found" };
+  }
+  const settled = await Promise.allSettled(signatures.map((sig) => sig.verified));
+  let firstError: string | undefined;
+  for (const res of settled) {
+    if (res.status === "fulfilled" && res.value === true) {
+      return { valid: true };
+    }
+    if (res.status === "rejected" && !firstError) {
+      firstError = res.reason instanceof Error ? res.reason.message : String(res.reason);
+    }
+  }
+  return { valid: false, reason: firstError || "Signature verification failed" };
+}
+
 export async function verifyInboundSignature(params: {
   contentType: string;
   bodyBytes: Uint8Array;
@@ -328,7 +348,7 @@ export async function decryptAndVerifyInboundEmail(params: {
         };
       } else {
         try {
-          await decryptResult.signatures[0].verified;
+          const __sigRes = await verifyAnyOpenPgpSignature(decryptResult.signatures); if (!__sigRes.valid) throw new Error(__sigRes.reason);
           verification = {
             status: "valid",
             fingerprint: resolvedSender.key.getFingerprint().toUpperCase(),

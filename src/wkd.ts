@@ -185,6 +185,7 @@ export async function cacheAutocryptKeyFromHeaders(
   expectedSenderEmail: string,
   kv?: KVNamespace,
   ttlSeconds = 86400 * 30,
+  allowTofuOverwrite = false,
 ): Promise<boolean> {
   if (!kv) return false;
   const autocryptHeader = headers.get("autocrypt");
@@ -196,6 +197,31 @@ export async function cacheAutocryptKeyFromHeaders(
   const expected = parseEmailAddress(expectedSenderEmail)?.normalized;
   if (expected && parsed.email !== expected) {
     return false;
+  }
+
+  // TOFU guard: do not silently replace an existing still-valid Autocrypt key with a different fingerprint
+  if (!allowTofuOverwrite) {
+    try {
+      const existingBuf = await kv.get(`autocrypt:${parsed.email}`, "arrayBuffer");
+      if (existingBuf && existingBuf.byteLength > 0) {
+        const existingValid = await validateOpenPgpKeyBytes(
+          new Uint8Array(existingBuf),
+          undefined,
+          true,
+        );
+        if (existingValid) {
+          const [oldKey, newKey] = await Promise.all([
+            openpgp.readKey({ binaryKey: existingValid }),
+            openpgp.readKey({ binaryKey: parsed.publicKeyBytes }),
+          ]);
+          if (oldKey.getFingerprint() !== newKey.getFingerprint()) {
+            return false;
+          }
+        }
+      }
+    } catch {
+      // Fall through if existing entry cannot be parsed
+    }
   }
 
   await kv
@@ -210,6 +236,7 @@ export async function cacheAutocryptKeyFromHeaders(
     .catch(() => {
       // Non-fatal cache write failure
     });
+  await kv.delete(`wkd-miss:${parsed.email}`).catch(() => {});
   return true;
 }
 
@@ -583,7 +610,7 @@ export async function discoverPublicKeyViaWkd(
             candidate.url,
             {
               method: "GET",
-              redirect: "follow",
+              redirect: "manual",
               headers: { Accept: "application/octet-stream" },
             },
             timeoutMs,
@@ -670,7 +697,7 @@ export async function discoverPublicKeyViaWkd(
     }
     if (source === "proton_hkp") {
       const found = await lookupViaHkp(
-        "https://api.protonmail.ch/pks/lookup",
+        "https://mail-api.proton.me/pks/lookup",
         normalizedEmail,
         fetchFn,
         timeoutMs,
@@ -826,8 +853,18 @@ export async function getCachedPublicKeyInfo(
   const binary = key.write();
   const fingerprint = key.getFingerprint().toUpperCase();
   const userIds = key.getUserIDs();
-  const exp = await key.getExpirationTime().catch(() => null);
-  const expirationDate = exp instanceof Date ? exp : null;
+  const primaryExp = await key.getExpirationTime().catch(() => null);
+  const encSubkey = await key.getEncryptionKey().catch(() => null);
+  const subkeyExp = encSubkey
+    ? await encSubkey.getExpirationTime().catch(() => null)
+    : null;
+  let expirationDate: Date | null = primaryExp instanceof Date ? primaryExp : null;
+  if (
+    subkeyExp instanceof Date &&
+    (!expirationDate || subkeyExp.getTime() < expirationDate.getTime())
+  ) {
+    expirationDate = subkeyExp;
+  }
   const revoked = await key.isRevoked().catch(() => false);
   const wkdHashes = new Set<string>();
   const wkdHashesByDomain = new Map<string, Set<string>>();
@@ -874,8 +911,12 @@ export function buildAutocryptGossipHeader(
     binStr += String.fromCharCode(publicKeyBytes[i]);
   }
   const b64 = btoa(binStr);
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += 74) {
+    lines.push(b64.slice(i, i + 74));
+  }
   const cleanAddr = parseEmailAddress(peerEmail)?.normalized ?? peerEmail.trim().toLowerCase();
-  return `Autocrypt-Gossip: addr=${cleanAddr}; keydata=${b64}`;
+  return `Autocrypt-Gossip: addr=${cleanAddr}; keydata=\r\n ${lines.join("\r\n ")}`;
 }
 
 /**
@@ -903,9 +944,7 @@ export async function buildOutboundAutocryptHeader(
       lines.push(b64.slice(i, i + 74));
     }
     const cleanAddr = parseEmailAddress(fromEmail)?.normalized ?? fromEmail.trim().toLowerCase();
-    return `addr=${cleanAddr}; prefer-encrypt=${preferEncrypt}; keydata=
- ${lines.join("
- ")}`;
+    return `addr=${cleanAddr}; prefer-encrypt=${preferEncrypt}; keydata=\r\n ${lines.join("\r\n ")}`;
   } catch {
     return null;
   }
@@ -951,25 +990,46 @@ export async function handleWkdServerRequest(
     return new Response("Not Found", { status: 404, headers: corsHeaders });
   }
 
-  const localParam = url.searchParams.get("l")?.toLowerCase();
-  if (localParam && env.PGP_ROUTING_KV) {
-    const computed = await computeWkdHash(localParam);
-    if (computed === requestedHash) {
-      const route = await env.PGP_ROUTING_KV.get<RecipientRouteConfig>(
-        `route:${localParam}@${requestedDomain}`,
-        "json",
-      );
-      if (route?.publicKeyArmored) {
-        const key = await openpgp.readKey({ armoredKey: route.publicKeyArmored });
-        const bin = key.write();
-        return new Response(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength) as ArrayBuffer, {
-          status: 200,
-          headers: {
-            ...corsHeaders,
-            "Content-Type": "application/octet-stream",
-          },
-        });
+  if (env.PGP_ROUTING_KV) {
+    try {
+      const localParam = url.searchParams.get("l")?.toLowerCase();
+      let routeKey: string | null = null;
+      if (localParam) {
+        const computed = await computeWkdHash(localParam);
+        if (computed === requestedHash) {
+          routeKey = `route:${localParam}@${requestedDomain}`;
+        }
       }
+      if (!routeKey) {
+        const mappedEmail = await env.PGP_ROUTING_KV.get(
+          `wkd-hash:${requestedDomain}:${requestedHash}`,
+        );
+        if (mappedEmail) {
+          routeKey = `route:${mappedEmail.toLowerCase()}`;
+        }
+      }
+      if (routeKey) {
+        const route = await env.PGP_ROUTING_KV.get<RecipientRouteConfig>(
+          routeKey,
+          "json",
+        );
+        if (route?.publicKeyArmored) {
+          const key = await openpgp.readKey({ armoredKey: route.publicKeyArmored });
+          const bin = key.write();
+          return new Response(
+            bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength) as ArrayBuffer,
+            {
+              status: 200,
+              headers: {
+                ...corsHeaders,
+                "Content-Type": "application/octet-stream",
+              },
+            },
+          );
+        }
+      }
+    } catch {
+      return new Response("Internal Key Error", { status: 500, headers: corsHeaders });
     }
   }
 
