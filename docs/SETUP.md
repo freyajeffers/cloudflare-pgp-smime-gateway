@@ -114,3 +114,26 @@ Push to `main` or run **Actions > Test and Deploy PGP/S/MIME Email Gateway > Run
    ./scripts/verify-dns.sh pgp.example.com example.com me
    GW_DOMAIN=pgp.example.com OUTBOUND_API_TOKEN="<token>" RESEND_WEBHOOK_SECRET="whsec_..." ./scripts/smoke-test.sh --test-webhook
    ```
+
+## 100% GitHub-Managed Configuration (Multi-Domain, Household Routes & Policies)
+
+Every Worker variable, core secret, per-route private key, and KV route/sender/policy entry can be managed declaratively from **GitHub Settings → Secrets and variables → Actions** without running manual `wrangler` or `curl /admin/kv` commands:
+
+- **`vars.EXTRA_VARS_JSON` (Repository Variable):** Optional JSON object of any additional Worker `[vars]` (for example `{"SMIME_RSA_PADDING":"RSA-OAEP","SEND_OWNER_DSN_ON_FAILURE":"true"}`).
+- **`secrets.EXTRA_SECRETS_JSON` (Repository Secret):** Optional JSON object mapping custom Worker secret names to secret values for secondary domains or household members (for example `{"SECOND_DOMAIN_SMIME_PRIVATE_KEY_PEM":"-----BEGIN PRIVATE KEY-----\n..."}`). Synced automatically via `wrangler secret bulk`.
+- **`vars.KV_ROUTES_JSON` / `secrets.KV_BOOTSTRAP_JSON`:** Optional JSON objects mapping allowed KV keys (`route:*`, `sender:*`, `policy:*`, `wkd:*`, `smime:*`) to string or JSON object values. Merged (`KV_BOOTSTRAP_JSON` overrides `KV_ROUTES_JSON` on key collision) and synced automatically via `wrangler kv bulk put`.
+
+Example `secrets.KV_BOOTSTRAP_JSON`:
+
+```json
+{
+  "route:alice@pgp.second.example": {
+    "destination": "alice@second.example",
+    "relayFrom": "alice@pgp.second.example",
+    "inboundMode": "reencrypt_smime",
+    "smimeCertPem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+    "smimePrivateKeySecret": "SECOND_DOMAIN_SMIME_PRIVATE_KEY_PEM"
+  },
+  "sender:alice@second.example": "route:alice@pgp.second.example"
+}
+```
