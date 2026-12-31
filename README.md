@@ -4,6 +4,13 @@ A zero-client-plugin, bidirectional encrypted email gateway running on **Cloudfl
 
 It supports **both OpenPGP (RFC 3156)** via `openpgp` v6 and **S/MIME (RFC 8551 / RFC 5652)** via `pkijs` v4 + `asn1js` v4 using native WebCrypto (`crypto.subtle`), with binary-safe `Uint8Array` MIME handling for 8bit attachments, a 9-tier key/certificate discovery waterfall, inline Apple Mail verification banners, streamlined `r+<token>@` & `send@` addressing, and RFC 5322 single-thread preservation across Resend/SES `Message-ID` rewriting.
 
+## What's New in (Production Hardening Release)
+
+- **Critical Runtime & Syntax Fixes**: Eliminated all unescaped newline literals in `src/mime.ts` and `src/wkd.ts`, replaced `decoder.decode` with `decoderAscii.decode` across MIME helpers, fixed `outboundPolicy` -> `corrPolicy` in `src/index.ts`, fixed `pkcs8: ArrayBuffer` typing in `src/smime.ts`, and restored all missing test imports + `Buffer`-free WebCrypto helpers in `test/pgp-router.test.ts`.
+- **Security & Anti-Spoofing Hardening**: Anchored `hasPassingOutboundAuth()` strictly to Cloudflare's `authserv-id` (fail-closed), switched `timingSafeEqualString()` to SHA-256 constant-time comparison, locked `getEnvStringSecret()` to an explicit `PGP_*`/`SMIME_*` allowlist with core-secret denylist, enforced `ownerRoute` isolation on `r+<token>@` tokens, added KV prefix allowlists + private-key redaction on `/admin/kv`, added CSP/`X-Frame-Options`/`Referrer-Policy` headers on `GET /`, and added 256 KiB size cap + bounce-loop guard on `POST /webhooks/resend`.
+- **Crypto, PKI & Interop Hardening**: Added bounded multi-user private-key cache (`Map`, max 8) and multi-signature `verifyAnyOpenPgpSignature` in `src/pgp.ts`; hardened `certSupportsEncryption` (EKU + `asn1js.fromBER` + `unusedBits`), `isCertificateCurrentlyValid` (fail-closed), DANE `SMIMEA` usage/email/TTL validation, dual-key CA chain verification, and AES-256-CBC enforcement in `src/smime.ts`; migrated Proton HKP to `mail-api.proton.me`, added WKD secondary KV hash index (`wkd-hash:<domain>:<hash>`) for household users, and fixed binary `wkd:<email>` storage for Proton `.asc` attachments.
+- **Workers Runtime & SMTP Hardening**: Added `limits.cpu_ms = 30000` and `MAX_RAW_BYTES = "12000000"` in `wrangler.jsonc`, zero-copy `rawMimeEntityBytes` handoff, SMTP 64 KiB / 100-line response caps, implicit-TLS port guard (`465`/`2465`), and `python3`-only hex conversion in `scripts/generate-dane-records.sh`.
+
 ## Architecture Overview
 
 ```text

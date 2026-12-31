@@ -192,7 +192,7 @@ export function buildOutboundThreadHeaders(params: {
   incomingMessageId?: string | null;
   incomingInReplyTo?: string | null;
   incomingReferences?: string | null;
-  relayDomain: string;
+  relayDomain: string | string[];
   storedReply?: ReplyTokenRecord | null;
 }): {
   inReplyTo?: string;
@@ -219,12 +219,18 @@ export function buildOutboundThreadHeaders(params: {
     incomingInReplyTo ? [incomingInReplyTo] : [],
   );
 
+  const relayDomains = Array.isArray(params.relayDomain)
+    ? params.relayDomain
+    : [params.relayDomain];
+  const isAnyRelayId = (id: string): boolean =>
+    relayDomains.some((d) => Boolean(d) && isRelayGeneratedMessageId(id, d));
+
   let targetInReplyTo: string | undefined;
   for (let i = incomingChain.length - 1; i >= 0; i--) {
     const candidate = incomingChain[i];
     if (
       candidate.toLowerCase() !== incomingMsgId?.toLowerCase() &&
-      !isRelayGeneratedMessageId(candidate, params.relayDomain)
+      !isAnyRelayId(candidate)
     ) {
       targetInReplyTo = candidate;
       break;
@@ -238,8 +244,11 @@ export function buildOutboundThreadHeaders(params: {
     targetInReplyTo = incomingInReplyTo;
   }
 
+  const hasNonRelayIncomingRef = incomingRefs.some((id) => !isAnyRelayId(id));
   const finalRefs = mergeUniqueMessageIds(
-    !incomingRefs.length && storedRefs.length ? storedRefs : [],
+    (!incomingRefs.length || !hasNonRelayIncomingRef) && storedRefs.length
+      ? storedRefs
+      : [],
     incomingRefs,
     incomingInReplyTo ? [incomingInReplyTo] : [],
     targetInReplyTo ? [targetInReplyTo] : [],

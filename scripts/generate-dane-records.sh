@@ -51,7 +51,7 @@ fi
 
 if [[ -n "$SMIME_CERT_PEM" ]]; then
   echo "=== 2. DANE SMIMEA (RFC 8162, usage=3 DANE-EE, selector=0 Full Cert, matching_type=0 Full DER) ==="
-  CERT_HEX="$(openssl x509 -in "$SMIME_CERT_PEM" -outform DER | xxd -p | tr -d '\n')"
+  CERT_HEX="$(openssl x509 -in "$SMIME_CERT_PEM" -outform DER | python3 -c 'import sys; print(sys.stdin.buffer.read().hex())')"
   echo "BIND Zone Line:"
   echo "${SMIMEA_OWNER}. 3600 IN SMIMEA 3 0 0 ${CERT_HEX}"
   echo ""

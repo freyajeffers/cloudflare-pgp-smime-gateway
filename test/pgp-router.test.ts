@@ -4,25 +4,36 @@ import * as openpgp from "openpgp";
 import * as pkijs from "pkijs";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import worker, {
+  getRelayDomainConfig,
   handleEmailEvent,
+  hasPassingOutboundAuth,
   OutboundKeyNotFoundError,
   processOutboundEmail,
+  resolveCorrespondentPolicy,
+  verifySvixSignature,
   type RuntimeDeps,
 } from "../src/index.js";
 import {
   buildMultipartEncryptedEmailBytes,
-  decodeQuotedPrintableBytes,
-  decodeRfc2047,
-  encodeQuotedPrintable,
-  encodeRfc2047Header,
   buildMultipartSignedEntityBytes,
+  bytesToBase64,
   bytesToReadableStream,
   concatBytes,
+  decodeQuotedPrintableBytes,
+  decodeRfc2047,
   encodeOutboundReplyAddress,
+  encodeQuotedPrintable,
+  encodeRfc2047Header,
+  extractAndStripComposeDirectives,
+  extractAttachedPgpKeysFromMime,
+  extractMultipartEncryptedPayload,
   extractMultipartSignedParts,
   getHeaderValue,
   indexOfBytes,
+  injectProtectedHeadersIntoMimeEntity,
+  injectVerificationBannerBytes,
   splitRawEmailBytes,
+  stripEchoedVerificationBanner,
 } from "../src/mime.js";
 import {
   encryptBinaryPayload,
@@ -30,16 +41,25 @@ import {
 } from "../src/pgp.js";
 import {
   dotStuffMimeBytes,
+  injectIdempotencyHeader,
   sendRawEmailViaResendSmtp,
   unstuffSmtpData,
   type SmtpSendParams,
 } from "../src/resend.js";
 import type { Env } from "../src/types.js";
-import { buildWkdUrls, computeDaneOpenPgpKeyName, computeWkdHash, discoverPublicKeyViaWkd, parseAutocryptHeader } from "../src/wkd.js";
+import {
+  buildAutocryptGossipHeader,
+  buildWkdUrls,
+  computeDaneOpenPgpKeyName,
+  computeWkdHash,
+  discoverPublicKeyViaWkd,
+  parseAutocryptHeader,
+} from "../src/wkd.js";
 import { computeShortReplyToken } from "../src/threading.js";
 import {
   buildSmimeEnvelopedEmailBytes,
   buildSmimeMultipartSignedEntityBytes,
+  certSupportsEncryption,
   certToPem,
   computeDaneSmimeaName,
   decryptAndVerifyInboundSmime,
@@ -1521,7 +1541,7 @@ describe("features: multi-domain, policies, Svix webhook, Autocrypt-Gossip, /con
 
   it("verifies valid Svix HMAC-SHA256 signatures and rejects tampered or stale webhooks", async () => {
     const rawSecretBytes = new TextEncoder().encode("0123456789abcdef0123456789abcdef");
-    const secretB64 = Buffer.from(rawSecretBytes).toString("base64");
+    const secretB64 = bytesToBase64(rawSecretBytes);
     const whsec = `whsec_${secretB64}`;
     const svixId = "msg_test_12345";
     const svixTs = String(Math.floor(Date.now() / 1000));
@@ -1539,7 +1559,7 @@ describe("features: multi-domain, policies, Svix webhook, Autocrypt-Gossip, /con
       key,
       new TextEncoder().encode(`${svixId}.${svixTs}.${body}`),
     );
-    const sigHeader = `v1,${Buffer.from(sigBuf).toString("base64")}`;
+    const sigHeader = `v1,${bytesToBase64(new Uint8Array(sigBuf))}`;
 
     const okHeaders = new Headers({
       "svix-id": svixId,
@@ -1563,9 +1583,10 @@ describe("features: multi-domain, policies, Svix webhook, Autocrypt-Gossip, /con
       curve: "curve25519Legacy",
       userIDs: [{ name: "Bob", email: "bob@example.com" }],
     });
-    const header = await buildAutocryptGossipHeader("bob@example.com", publicKey);
+    const pubKeyObj = await openpgp.readKey({ armoredKey: publicKey });
+    const header = buildAutocryptGossipHeader("bob@example.com", pubKeyObj.write());
     expect(header).toMatch(/^Autocrypt-Gossip: addr=bob@example\.com; keydata=/);
-    expect(header.includes("\r\n ")).toBe(true);
+    expect(header?.includes("\r\n ")).toBe(true);
   });
 
   it("serves RFC 6350 vCard 4.0 at GET /contact.vcf", async () => {
@@ -1616,7 +1637,7 @@ describe("features: multi-domain, policies, Svix webhook, Autocrypt-Gossip, /con
       curve: "curve25519Legacy",
       userIDs: [{ name: "Proton Peer", email: "peer@proton.me" }],
     });
-    const b64Key = Buffer.from(publicKey, "utf-8").toString("base64");
+    const b64Key = bytesToBase64(new TextEncoder().encode(publicKey));
     const mime = [
       'Content-Type: multipart/mixed; boundary="pm-bnd"',
       "",
@@ -1652,5 +1673,75 @@ describe("features: multi-domain, policies, Svix webhook, Autocrypt-Gossip, /con
     expect(wrapped).toContain("Subject: Confidential Deal\r\n");
     expect(wrapped).toContain('protected-headers="v1"');
     expect(wrapped).toContain("Secret reply body");
+  });
+
+  it("enforces Cloudflare authserv-id anchoring in hasPassingOutboundAuth (fail-closed)", () => {
+    const spoofed = new Headers({
+      "authentication-results": "evil.attacker.example; dmarc=pass spf=pass dkim=pass",
+    });
+    expect(hasPassingOutboundAuth(spoofed)).toBe(false);
+
+    const cfPass = new Headers({
+      "authentication-results":
+        "mx.cloudflare.net; spf=pass; dkim=pass; dmarc=pass, evil.example; dmarc=fail",
+    });
+    expect(hasPassingOutboundAuth(cfPass)).toBe(true);
+
+    const cfFail = new Headers({
+      "authentication-results":
+        "mx.cloudflare.net; spf=pass; dkim=pass; dmarc=fail",
+    });
+    expect(hasPassingOutboundAuth(cfFail)).toBe(false);
+  });
+
+  it("rejects reserved core secret names in PUT /admin/kv/route/*", async () => {
+    const fakeKv = {
+      get: vi.fn(async () => null),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => {}),
+      list: vi.fn(async () => ({ keys: [], list_complete: true })),
+    } as unknown as KVNamespace;
+    const testEnv = {
+      RELAY_DOMAIN: "pgp.example.com",
+      RELAY_FROM: "me@pgp.example.com",
+      OUTBOUND_API_TOKEN: "test-admin-token-1234",
+      PGP_ROUTING_KV: fakeKv,
+    } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request("https://pgp.example.com/admin/kv/route/member@pgp.family.example", {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer test-admin-token-1234",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          destination: "member@family.example",
+          privateKeySecret: "RESEND_API_KEY",
+        }),
+      }),
+      testEnv,
+      {} as ExecutionContext,
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects oversized POST /webhooks/resend payloads (>256 KiB) with 413", async () => {
+    const testEnv = {
+      RELAY_DOMAIN: "pgp.example.com",
+      RELAY_FROM: "me@pgp.example.com",
+      RESEND_WEBHOOK_SECRET: "whsec_dGVzdHNlY3JldA==",
+    } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request("https://pgp.example.com/webhooks/resend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "x".repeat(270000),
+      }),
+      testEnv,
+      {} as ExecutionContext,
+    );
+    expect(res.status).toBe(413);
   });
 });
