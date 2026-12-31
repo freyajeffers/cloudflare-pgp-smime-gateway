@@ -1,14 +1,49 @@
 import { connect } from "cloudflare:sockets";
-import { concatBytes } from "./mime.js";
+import { concatBytes, splitRawEmailBytes } from "./mime.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("latin1");
+
+export class SmtpError extends Error {
+  readonly code: number;
+  readonly retryable: boolean;
+  readonly stage: string;
+  readonly lines: string[];
+
+  constructor(params: {
+    code: number;
+    retryable: boolean;
+    stage: string;
+    lines: string[];
+    message?: string;
+  }) {
+    super(
+      params.message ??
+        `Resend SMTP error during ${params.stage}: code ${params.code} (${params.lines.join(" | ")})`,
+    );
+    this.name = "SmtpError";
+    this.code = params.code;
+    this.retryable = params.retryable;
+    this.stage = params.stage;
+    this.lines = params.lines;
+  }
+}
 
 export interface ResendSmtpConfig {
   apiKey: string;
   host?: string;
   port?: number;
   ehloDomain: string;
+  /** Connect/greeting timeout in ms (default: 8000) */
+  connectTimeoutMs?: number;
+  /** Per-command SMTP timeout in ms (default: 10000) */
+  commandTimeoutMs?: number;
+  /** DATA transfer timeout in ms (default: 20000) */
+  dataTimeoutMs?: number;
+  /** Max transient retries on 4xx or socket timeout (default: 1) */
+  maxRetries?: number;
+  /** Override retry delay in ms (defaults to jittered 500-1200ms) */
+  retryDelayMs?: number;
   /** Optional socket factory for unit testing without live TCP */
   connectImpl?: typeof connect;
 }
@@ -17,6 +52,65 @@ export interface SmtpSendParams {
   mailFrom: string;
   rcptTo: string;
   rawMimeBytes: Uint8Array;
+  /** Optional Resend-Idempotency-Key header value (honored 24h by Resend SMTP) */
+  idempotencyKey?: string;
+}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  stage: string,
+): Promise<T> {
+  if (timeoutMs <= 0) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new SmtpError({
+          code: 421,
+          retryable: true,
+          stage,
+          lines: [`Timed out after ${timeoutMs}ms`],
+          message: `Resend SMTP timeout during ${stage} (${timeoutMs}ms)`,
+        }),
+      );
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Injects a `Resend-Idempotency-Key` header into raw RFC 5322 bytes if not already present.
+ */
+export function injectIdempotencyHeader(
+  rawMimeBytes: Uint8Array,
+  idempotencyKey?: string,
+): Uint8Array {
+  if (!idempotencyKey) return rawMimeBytes;
+  const cleanKey = idempotencyKey.replace(/[\r\n]/g, "").trim();
+  if (!cleanKey) return rawMimeBytes;
+
+  const { headerBytes, bodyBytes, separator } = splitRawEmailBytes(rawMimeBytes);
+  if (!separator) return rawMimeBytes;
+  const headerStr = decoder.decode(headerBytes);
+  if (/^resend-idempotency-key\s*:/im.test(headerStr)) {
+    return rawMimeBytes;
+  }
+  const injected = encoder.encode(`Resend-Idempotency-Key: ${cleanKey}\r\n`);
+  return concatBytes(injected, headerBytes, encoder.encode(separator), bodyBytes);
 }
 
 /**
@@ -25,7 +119,6 @@ export interface SmtpSendParams {
  * Also ensures the message ends with CRLF before the terminating `.\r\n`.
  */
 export function dotStuffMimeBytes(raw: Uint8Array): Uint8Array {
-  // Count how many leading dots at start-of-line need stuffing
   let extraDots = 0;
   for (let i = 0; i < raw.byteLength; i++) {
     const isLineStart = i === 0 || raw[i - 1] === 0x0a;
@@ -68,17 +161,25 @@ class SmtpResponseReader {
     this.reader = readable.getReader();
   }
 
-  async readResponse(): Promise<{ code: number; lines: string[] }> {
+  async readResponse(timeoutMs: number, stage: string): Promise<{ code: number; lines: string[] }> {
     const lines: string[] = [];
 
     while (true) {
       let nlIdx = this.buffer.indexOf("\n");
       while (nlIdx === -1) {
-        const { value, done } = await this.reader.read();
+        const { value, done } = await withTimeout(
+          this.reader.read(),
+          timeoutMs,
+          stage,
+        );
         if (done) {
-          throw new Error(
-            `Unexpected EOF from SMTP server. Partial response: ${lines.join(" | ")} ${this.buffer}`,
-          );
+          throw new SmtpError({
+            code: 421,
+            retryable: true,
+            stage,
+            lines,
+            message: `Unexpected EOF from SMTP server during ${stage}. Partial response: ${lines.join(" | ")} ${this.buffer}`,
+          });
         }
         this.buffer += decoder.decode(value);
         nlIdx = this.buffer.indexOf("\n");
@@ -111,9 +212,14 @@ function assertSmtpCode(
   stage: string,
 ): void {
   if (!expectedCodes.includes(resp.code)) {
-    throw new Error(
-      `Resend SMTP error during ${stage}: expected ${expectedCodes.join("/")}, got ${resp.code} (${resp.lines.join(" | ")})`,
-    );
+    const retryable = resp.code >= 400 && resp.code < 500;
+    throw new SmtpError({
+      code: resp.code,
+      retryable,
+      stage,
+      lines: resp.lines,
+      message: `Resend SMTP error during ${stage}: expected ${expectedCodes.join("/")}, got ${resp.code} (${resp.lines.join(" | ")})`,
+    });
   }
 }
 
@@ -125,25 +231,20 @@ function sanitizeEnvelopeAddress(addr: string): string {
   return clean;
 }
 
-/**
- * Sends a raw binary-safe RFC 5322 MIME message (including PGP/MIME multipart/encrypted
- * and multipart/signed) via Resend SMTPS (smtp.resend.com:465, implicit TLS) using
- * Cloudflare Workers native `cloudflare:sockets`.
- */
-export async function sendRawEmailViaResendSmtp(
+async function sendSingleSmtpAttempt(
   params: SmtpSendParams,
   config: ResendSmtpConfig,
+  payloadBytes: Uint8Array,
 ): Promise<{ smtpReply: string }> {
-  if (!config.apiKey) {
-    throw new Error("RESEND_API_KEY secret is not configured");
-  }
-
   const host = config.host || "smtp.resend.com";
   const port = config.port ?? 465;
   const connectFn = config.connectImpl ?? connect;
   const mailFrom = sanitizeEnvelopeAddress(params.mailFrom);
   const rcptTo = sanitizeEnvelopeAddress(params.rcptTo);
   const ehloHost = config.ehloDomain.replace(/[^a-zA-Z0-9.-]/g, "") || "localhost";
+  const connectTimeoutMs = config.connectTimeoutMs ?? 8000;
+  const commandTimeoutMs = config.commandTimeoutMs ?? 10000;
+  const dataTimeoutMs = config.dataTimeoutMs ?? 20000;
 
   const socket = connectFn(
     { hostname: host, port },
@@ -153,51 +254,55 @@ export async function sendRawEmailViaResendSmtp(
   const reader = new SmtpResponseReader(socket.readable);
   const writer = socket.writable.getWriter();
 
-  const writeCommand = async (cmd: string) => {
-    await writer.write(encoder.encode(`${cmd}\r\n`));
+  const writeCommand = async (cmd: string, stage: string) => {
+    await withTimeout(
+      writer.write(encoder.encode(`${cmd}\r\n`)),
+      commandTimeoutMs,
+      stage,
+    );
   };
 
   try {
     // 1. Server greeting
-    const greeting = await reader.readResponse();
+    const greeting = await reader.readResponse(connectTimeoutMs, "greeting");
     assertSmtpCode(greeting, [220], "greeting");
 
     // 2. EHLO
-    await writeCommand(`EHLO ${ehloHost}`);
-    const ehlo = await reader.readResponse();
+    await writeCommand(`EHLO ${ehloHost}`, "EHLO");
+    const ehlo = await reader.readResponse(commandTimeoutMs, "EHLO");
     assertSmtpCode(ehlo, [250], "EHLO");
 
     // 3. AUTH PLAIN (username = "resend", password = RESEND_API_KEY)
     const authPayload = btoa(`\0resend\0${config.apiKey}`);
-    await writeCommand(`AUTH PLAIN ${authPayload}`);
-    const authResp = await reader.readResponse();
+    await writeCommand(`AUTH PLAIN ${authPayload}`, "AUTH PLAIN");
+    const authResp = await reader.readResponse(commandTimeoutMs, "AUTH PLAIN");
     assertSmtpCode(authResp, [235], "AUTH PLAIN");
 
     // 4. MAIL FROM
-    await writeCommand(`MAIL FROM:<${mailFrom}>`);
-    const mailResp = await reader.readResponse();
+    await writeCommand(`MAIL FROM:<${mailFrom}>`, "MAIL FROM");
+    const mailResp = await reader.readResponse(commandTimeoutMs, "MAIL FROM");
     assertSmtpCode(mailResp, [250], "MAIL FROM");
 
     // 5. RCPT TO
-    await writeCommand(`RCPT TO:<${rcptTo}>`);
-    const rcptResp = await reader.readResponse();
+    await writeCommand(`RCPT TO:<${rcptTo}>`, "RCPT TO");
+    const rcptResp = await reader.readResponse(commandTimeoutMs, "RCPT TO");
     assertSmtpCode(rcptResp, [250, 251], "RCPT TO");
 
     // 6. DATA
-    await writeCommand("DATA");
-    const dataResp = await reader.readResponse();
+    await writeCommand("DATA", "DATA");
+    const dataResp = await reader.readResponse(commandTimeoutMs, "DATA");
     assertSmtpCode(dataResp, [354], "DATA");
 
     // 7. Binary-safe dot-stuffed RFC 5322 payload + terminating ".\r\n"
-    const stuffedPayload = dotStuffMimeBytes(params.rawMimeBytes);
-    await writer.write(stuffedPayload);
-    const acceptResp = await reader.readResponse();
+    const stuffedPayload = dotStuffMimeBytes(payloadBytes);
+    await withTimeout(writer.write(stuffedPayload), dataTimeoutMs, "DATA transfer");
+    const acceptResp = await reader.readResponse(dataTimeoutMs, "DATA commit");
     assertSmtpCode(acceptResp, [250], "DATA commit");
 
     // 8. QUIT (best-effort)
     try {
-      await writeCommand("QUIT");
-      await reader.readResponse();
+      await writeCommand("QUIT", "QUIT");
+      await reader.readResponse(2000, "QUIT");
     } catch {
       // Some servers close immediately after QUIT
     }
@@ -219,6 +324,49 @@ export async function sendRawEmailViaResendSmtp(
 }
 
 /**
+ * Sends a raw binary-safe RFC 5322 MIME message (including PGP/MIME multipart/encrypted,
+ * multipart/signed, and S/MIME application/pkcs7-mime) via Resend SMTPS (smtp.resend.com:465)
+ * with per-phase timeouts, Resend-Idempotency-Key injection, and 1 bounded transient retry.
+ */
+export async function sendRawEmailViaResendSmtp(
+  params: SmtpSendParams,
+  config: ResendSmtpConfig,
+): Promise<{ smtpReply: string }> {
+  if (!config.apiKey) {
+    throw new Error("RESEND_API_KEY secret is not configured");
+  }
+
+  const payloadBytes = injectIdempotencyHeader(
+    params.rawMimeBytes,
+    params.idempotencyKey,
+  );
+  const maxRetries = config.maxRetries ?? 1;
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await sendSingleSmtpAttempt(params, config, payloadBytes);
+    } catch (err) {
+      lastErr = err;
+      const isRetryable =
+        err instanceof SmtpError
+          ? err.retryable
+          : !(err instanceof Error && err.message.startsWith("Invalid SMTP"));
+
+      if (!isRetryable || attempt >= maxRetries) {
+        throw err;
+      }
+
+      const delay =
+        config.retryDelayMs ?? Math.floor(500 + Math.random() * 700);
+      await sleep(delay);
+    }
+  }
+
+  throw lastErr;
+}
+
+/**
  * Helper for tests/debugging: strips dot-stuffing and trailing `.\r\n` from an SMTP DATA stream.
  */
 export function unstuffSmtpData(stuffed: Uint8Array): Uint8Array {
@@ -229,7 +377,6 @@ export function unstuffSmtpData(stuffed: Uint8Array): Uint8Array {
     if (stuffed[i] === 0x0a || i === stuffed.byteLength - 1) {
       const lineEnd = i + 1;
       const line = stuffed.subarray(lineStart, lineEnd);
-      // Terminating ".\r\n" or ".\n"
       if (
         (line.byteLength === 3 &&
           line[0] === 0x2e &&

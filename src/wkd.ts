@@ -221,6 +221,7 @@ export async function cacheAutocryptKeyFromHeaders(
 async function validateOpenPgpKeyBytes(
   rawBytes: Uint8Array,
   requireMatchingEmail?: string,
+  checkUsability = false,
 ): Promise<Uint8Array | null> {
   if (rawBytes.byteLength === 0) return null;
 
@@ -248,6 +249,24 @@ async function validateOpenPgpKeyBytes(
       return parsed?.normalized === target;
     });
     if (!matches) {
+      return null;
+    }
+  }
+
+  if (checkUsability) {
+    try {
+      if (await key.isRevoked()) {
+        return null;
+      }
+      const exp = await key.getExpirationTime();
+      if (exp instanceof Date && exp.getTime() < Date.now()) {
+        return null;
+      }
+      const encSubkey = await key.getEncryptionKey().catch(() => null);
+      if (!encSubkey) {
+        return null;
+      }
+    } catch {
       return null;
     }
   }
@@ -439,6 +458,10 @@ export interface WkdLookupOptions {
   discoveryOrder?: string[];
   /** Require DNSSEC AD=true for DANE OPENPGPKEY records (default: true) */
   daneRequireDnssec?: boolean;
+  /** Short TTL in seconds for negative-cache misses (`wkd-miss:<email>`, default: 900) */
+  negativeCacheTtlSeconds?: number;
+  /** When true (outbound encryption), rejects revoked, expired, or non-encrypting keys */
+  checkUsability?: boolean;
 }
 
 export function parseDiscoveryOrder(raw?: string): DiscoverySource[] {
@@ -477,21 +500,28 @@ export async function discoverPublicKeyViaWkd(
   const normalizedEmail = `${urls.localPart}@${urls.domain}`;
   const cacheKey = `wkd:${normalizedEmail}`;
   const pinnedKey = `key:${normalizedEmail}`;
+  const missKey = `wkd-miss:${normalizedEmail}`;
   const ttl = Math.max(60, options.cacheTtlSeconds ?? 3600);
+  const negTtl = Math.max(60, options.negativeCacheTtlSeconds ?? 900);
   const fetchFn = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 2500;
   const requireDnssec = options.daneRequireDnssec ?? true;
+  const checkUsability = options.checkUsability ?? false;
   const sources =
     options.discoveryOrder && options.discoveryOrder.length > 0
       ? options.discoveryOrder
       : [...DEFAULT_KEY_DISCOVERY_ORDER];
 
-  // 1. Check KV pinned override (`key:<email>`) and KV cache (`wkd:<email>`)
+  // 1. Check KV pinned override (`key:<email>`), KV cache (`wkd:<email>`), and negative miss cache (`wkd-miss:<email>`)
   if (options.kv) {
     try {
       const pinned = await options.kv.get(pinnedKey, "arrayBuffer");
       if (pinned && pinned.byteLength > 0) {
-        const validated = await validateOpenPgpKeyBytes(new Uint8Array(pinned));
+        const validated = await validateOpenPgpKeyBytes(
+          new Uint8Array(pinned),
+          undefined,
+          checkUsability,
+        );
         if (validated) {
           return {
             status: "found",
@@ -503,11 +533,23 @@ export async function discoverPublicKeyViaWkd(
 
       const cached = await options.kv.get(cacheKey, "arrayBuffer");
       if (cached && cached.byteLength > 0) {
-        return {
-          status: "found",
-          method: "kv_cache",
-          publicKeyBytes: new Uint8Array(cached),
-        };
+        const validated = await validateOpenPgpKeyBytes(
+          new Uint8Array(cached),
+          undefined,
+          checkUsability,
+        );
+        if (validated) {
+          return {
+            status: "found",
+            method: "kv_cache",
+            publicKeyBytes: validated,
+          };
+        }
+      }
+
+      const missSentinel = await options.kv.get(missKey);
+      if (missSentinel === "0") {
+        return { status: "not_found" };
       }
     } catch {
       // Ignore cache read failures and fall through to live discovery
@@ -522,12 +564,13 @@ export async function discoverPublicKeyViaWkd(
         bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
         { expirationTtl: ttl },
       )
-      .catch(() => {
-        // Non-fatal cache write error
-      });
+      .catch(() => {});
+    await options.kv.delete(missKey).catch(() => {});
   };
 
-  for (const source of sources) {
+  const runSingleSource = async (
+    source: DiscoverySource,
+  ): Promise<WkdLookupResult | null> => {
     if (source === "wkd") {
       const candidates: Array<{ method: "advanced" | "direct"; url: string }> = [
         { method: "advanced", url: urls.advancedUrl },
@@ -547,9 +590,12 @@ export async function discoverPublicKeyViaWkd(
           );
           if (!response.ok) continue;
           const rawBytes = new Uint8Array(await response.arrayBuffer());
-          const validated = await validateOpenPgpKeyBytes(rawBytes);
+          const validated = await validateOpenPgpKeyBytes(
+            rawBytes,
+            undefined,
+            checkUsability,
+          );
           if (!validated) continue;
-          await saveToCache(validated);
           return {
             status: "found",
             method: candidate.method,
@@ -560,7 +606,9 @@ export async function discoverPublicKeyViaWkd(
           continue;
         }
       }
-    } else if (source === "dane") {
+      return null;
+    }
+    if (source === "dane") {
       const found = await lookupViaDane(
         normalizedEmail,
         fetchFn,
@@ -568,41 +616,59 @@ export async function discoverPublicKeyViaWkd(
         requireDnssec,
       );
       if (found) {
-        await saveToCache(found.publicKeyBytes);
-        return {
-          status: "found",
-          method: "dane",
-          url: found.url,
-          publicKeyBytes: found.publicKeyBytes,
-        };
+        const validated = checkUsability
+          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
+          : found.publicKeyBytes;
+        if (validated) {
+          return {
+            status: "found",
+            method: "dane",
+            url: found.url,
+            publicKeyBytes: validated,
+          };
+        }
       }
-    } else if (source === "keys_openpgp_org") {
+      return null;
+    }
+    if (source === "keys_openpgp_org") {
       const found = await lookupViaKeysOpenPgpOrg(
         normalizedEmail,
         fetchFn,
         timeoutMs,
       );
       if (found) {
-        await saveToCache(found.publicKeyBytes);
-        return {
-          status: "found",
-          method: "keys_openpgp_org",
-          url: found.url,
-          publicKeyBytes: found.publicKeyBytes,
-        };
+        const validated = checkUsability
+          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
+          : found.publicKeyBytes;
+        if (validated) {
+          return {
+            status: "found",
+            method: "keys_openpgp_org",
+            url: found.url,
+            publicKeyBytes: validated,
+          };
+        }
       }
-    } else if (source === "mailvelope") {
+      return null;
+    }
+    if (source === "mailvelope") {
       const found = await lookupViaMailvelope(normalizedEmail, fetchFn, timeoutMs);
       if (found) {
-        await saveToCache(found.publicKeyBytes);
-        return {
-          status: "found",
-          method: "mailvelope",
-          url: found.url,
-          publicKeyBytes: found.publicKeyBytes,
-        };
+        const validated = checkUsability
+          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
+          : found.publicKeyBytes;
+        if (validated) {
+          return {
+            status: "found",
+            method: "mailvelope",
+            url: found.url,
+            publicKeyBytes: validated,
+          };
+        }
       }
-    } else if (source === "proton_hkp") {
+      return null;
+    }
+    if (source === "proton_hkp") {
       const found = await lookupViaHkp(
         "https://api.protonmail.ch/pks/lookup",
         normalizedEmail,
@@ -611,15 +677,21 @@ export async function discoverPublicKeyViaWkd(
         true,
       );
       if (found) {
-        await saveToCache(found.publicKeyBytes);
-        return {
-          status: "found",
-          method: "proton_hkp",
-          url: found.url,
-          publicKeyBytes: found.publicKeyBytes,
-        };
+        const validated = checkUsability
+          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
+          : found.publicKeyBytes;
+        if (validated) {
+          return {
+            status: "found",
+            method: "proton_hkp",
+            url: found.url,
+            publicKeyBytes: validated,
+          };
+        }
       }
-    } else if (source === "ubuntu_hkp") {
+      return null;
+    }
+    if (source === "ubuntu_hkp") {
       const found = await lookupViaHkp(
         "https://keyserver.ubuntu.com/pks/lookup",
         normalizedEmail,
@@ -628,22 +700,32 @@ export async function discoverPublicKeyViaWkd(
         true,
       );
       if (found) {
-        await saveToCache(found.publicKeyBytes);
-        return {
-          status: "found",
-          method: "ubuntu_hkp",
-          url: found.url,
-          publicKeyBytes: found.publicKeyBytes,
-        };
+        const validated = checkUsability
+          ? await validateOpenPgpKeyBytes(found.publicKeyBytes, undefined, true)
+          : found.publicKeyBytes;
+        if (validated) {
+          return {
+            status: "found",
+            method: "ubuntu_hkp",
+            url: found.url,
+            publicKeyBytes: validated,
+          };
+        }
       }
-    } else if (source === "autocrypt_cache" && options.kv) {
+      return null;
+    }
+    if (source === "autocrypt_cache" && options.kv) {
       try {
         const ac = await options.kv.get(
           `autocrypt:${normalizedEmail}`,
           "arrayBuffer",
         );
         if (ac && ac.byteLength > 0) {
-          const validated = await validateOpenPgpKeyBytes(new Uint8Array(ac));
+          const validated = await validateOpenPgpKeyBytes(
+            new Uint8Array(ac),
+            undefined,
+            checkUsability,
+          );
           if (validated) {
             return {
               status: "found",
@@ -653,9 +735,60 @@ export async function discoverPublicKeyViaWkd(
           }
         }
       } catch {
-        continue;
+        return null;
       }
     }
+    return null;
+  };
+
+  // Stage 1 (Fast Tier): race authoritative sources + local autocrypt in parallel, preserving `sources` priority
+  const fastSet = new Set<DiscoverySource>([
+    "wkd",
+    "dane",
+    "keys_openpgp_org",
+  ]);
+  const fastSources = sources.filter((s) => fastSet.has(s));
+  const slowSources = sources.filter(
+    (s) => !fastSet.has(s) && s !== "autocrypt_cache",
+  );
+  const includeAutocrypt = sources.includes("autocrypt_cache");
+
+  if (fastSources.length > 0) {
+    const fastResults = await Promise.all(
+      fastSources.map((s) => runSingleSource(s).catch(() => null)),
+    );
+    for (const res of fastResults) {
+      if (res && res.status === "found" && res.publicKeyBytes) {
+        await saveToCache(res.publicKeyBytes);
+        return res;
+      }
+    }
+  }
+
+  // Stage 2 (Fallback Tier): check local autocrypt cache alongside parallel HKP keyservers
+  if (slowSources.length > 0 || includeAutocrypt) {
+    const stage2Sources: DiscoverySource[] = [
+      ...slowSources,
+      ...(includeAutocrypt ? (["autocrypt_cache"] as DiscoverySource[]) : []),
+    ];
+    const stage2Results = await Promise.all(
+      stage2Sources.map((s) => runSingleSource(s).catch(() => null)),
+    );
+    for (const res of stage2Results) {
+      if (res && res.status === "found" && res.publicKeyBytes) {
+        if (res.method !== "autocrypt_cache") {
+          await saveToCache(res.publicKeyBytes);
+        }
+        return res;
+      }
+    }
+  }
+
+  // Record short-TTL negative cache sentinel so repeat emails to non-PGP recipients skip live lookups
+  if (options.kv) {
+    await options.kv
+      .put(missKey, "0", { expirationTtl: negTtl })
+      .catch(() => {});
   }
 
   return { status: "not_found" };
@@ -665,6 +798,88 @@ export async function discoverPublicKeyViaWkd(
  * Serves your own domain's WKD endpoints (both Advanced and Direct paths + policy)
  * so external senders can auto-discover your public key.
  */
+export interface CachedPublicKeyInfo {
+  raw: string;
+  key: openpgp.Key;
+  binary: Uint8Array;
+  fingerprint: string;
+  userIds: string[];
+  expirationDate: Date | null;
+  revoked: boolean;
+  wkdHashes: Set<string>;
+}
+
+let cachedPublicKeyInfo: CachedPublicKeyInfo | null = null;
+
+/**
+ * Isolate-level memoization for the Worker's own PGP_PUBLIC_KEY secret.
+ * Avoids re-parsing OpenPGP packets and SHA-1 Z-Base-32 hashes on every WKD/Autocrypt/health call.
+ */
+export async function getCachedPublicKeyInfo(
+  armoredKey: string,
+): Promise<CachedPublicKeyInfo> {
+  if (cachedPublicKeyInfo && cachedPublicKeyInfo.raw === armoredKey) {
+    return cachedPublicKeyInfo;
+  }
+  const key = await openpgp.readKey({ armoredKey });
+  const binary = key.write();
+  const fingerprint = key.getFingerprint().toUpperCase();
+  const userIds = key.getUserIDs();
+  const exp = await key.getExpirationTime().catch(() => null);
+  const expirationDate = exp instanceof Date ? exp : null;
+  const revoked = await key.isRevoked().catch(() => false);
+  const wkdHashes = new Set<string>();
+  for (const uid of userIds) {
+    const parsed = parseEmailAddress(uid);
+    if (!parsed) continue;
+    wkdHashes.add(await computeWkdHash(parsed.localPart));
+  }
+  cachedPublicKeyInfo = {
+    raw: armoredKey,
+    key,
+    binary,
+    fingerprint,
+    userIds,
+    expirationDate,
+    revoked,
+    wkdHashes,
+  };
+  return cachedPublicKeyInfo;
+}
+
+/**
+ * Builds an RFC Autocrypt Level 1 header value folded at 76 chars per RFC 5322:
+ *   `addr=<fromEmail>; prefer-encrypt=mutual; keydata=<base64>`
+ * Returns null if keydata exceeds 10 KiB to stay safely within SMTP header size limits.
+ */
+export async function buildOutboundAutocryptHeader(
+  fromEmail: string,
+  publicKeyArmored: string,
+  preferEncrypt: "mutual" | "nopreference" = "mutual",
+): Promise<string | null> {
+  try {
+    const info = await getCachedPublicKeyInfo(publicKeyArmored);
+    if (info.binary.byteLength === 0 || info.binary.byteLength > 10240) {
+      return null;
+    }
+    let binStr = "";
+    for (let i = 0; i < info.binary.byteLength; i++) {
+      binStr += String.fromCharCode(info.binary[i]);
+    }
+    const b64 = btoa(binStr);
+    const lines: string[] = [];
+    for (let i = 0; i < b64.length; i += 74) {
+      lines.push(b64.slice(i, i + 74));
+    }
+    const cleanAddr = parseEmailAddress(fromEmail)?.normalized ?? fromEmail.trim().toLowerCase();
+    return `addr=${cleanAddr}; prefer-encrypt=${preferEncrypt}; keydata=
+ ${lines.join("
+ ")}`;
+  } catch {
+    return null;
+  }
+}
+
 export async function handleWkdServerRequest(
   request: Request,
   env: Env,
@@ -695,7 +910,11 @@ export async function handleWkdServerRequest(
   );
 
   const requestedHash = advancedMatch?.[2] ?? directMatch?.[1];
-  const requestedDomain = (advancedMatch?.[1] ?? env.RELAY_DOMAIN).toLowerCase();
+  const hostDomain = url.hostname.toLowerCase().replace(/^openpgpkey\./, "");
+  const requestedDomain = (
+    advancedMatch?.[1] ??
+    (hostDomain && hostDomain !== "localhost" ? hostDomain : env.RELAY_DOMAIN)
+  ).toLowerCase();
 
   if (!requestedHash) {
     return new Response("Not Found", { status: 404, headers: corsHeaders });
@@ -725,22 +944,21 @@ export async function handleWkdServerRequest(
 
   if (env.PGP_PUBLIC_KEY) {
     try {
-      const key = await openpgp.readKey({ armoredKey: env.PGP_PUBLIC_KEY });
-      const userIds = key.getUserIDs();
-      for (const uid of userIds) {
-        const parsed = parseEmailAddress(uid);
-        if (!parsed) continue;
-        const hash = await computeWkdHash(parsed.localPart);
-        if (hash === requestedHash) {
-          const bin = key.write();
-        return new Response(bin.buffer.slice(bin.byteOffset, bin.byteOffset + bin.byteLength) as ArrayBuffer, {
+      const info = await getCachedPublicKeyInfo(env.PGP_PUBLIC_KEY);
+      if (info.wkdHashes.has(requestedHash)) {
+        return new Response(
+          info.binary.buffer.slice(
+            info.binary.byteOffset,
+            info.binary.byteOffset + info.binary.byteLength,
+          ) as ArrayBuffer,
+          {
             status: 200,
             headers: {
               ...corsHeaders,
               "Content-Type": "application/octet-stream",
             },
-          });
-        }
+          },
+        );
       }
     } catch {
       return new Response("Internal Key Error", { status: 500, headers: corsHeaders });

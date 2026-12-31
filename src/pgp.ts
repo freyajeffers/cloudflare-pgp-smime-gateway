@@ -18,20 +18,37 @@ import { discoverPublicKeyViaWkd, type WkdLookupOptions } from "./wkd.js";
 /**
  * Loads an ASCII-armored OpenPGP private key and decrypts it if a passphrase is provided.
  */
+let cachedPrivateKeyEntry: {
+  armoredKey: string;
+  passphrase?: string;
+  key: openpgp.PrivateKey;
+} | null = null;
+
 export async function loadPrivateKey(
   armoredKey: string,
   passphrase?: string,
 ): Promise<openpgp.PrivateKey> {
+  if (
+    cachedPrivateKeyEntry &&
+    cachedPrivateKeyEntry.armoredKey === armoredKey &&
+    cachedPrivateKeyEntry.passphrase === passphrase
+  ) {
+    return cachedPrivateKeyEntry.key;
+  }
   const privateKey = await openpgp.readPrivateKey({ armoredKey });
+  let resolved: openpgp.PrivateKey;
   if (privateKey.isDecrypted()) {
-    return privateKey;
+    resolved = privateKey;
+  } else {
+    if (!passphrase) {
+      throw new Error(
+        "PGP_PRIVATE_KEY is encrypted but PGP_PRIVATE_KEY_PASSPHRASE is not set",
+      );
+    }
+    resolved = await openpgp.decryptKey({ privateKey, passphrase });
   }
-  if (!passphrase) {
-    throw new Error(
-      "PGP_PRIVATE_KEY is encrypted but PGP_PRIVATE_KEY_PASSPHRASE is not set",
-    );
-  }
-  return openpgp.decryptKey({ privateKey, passphrase });
+  cachedPrivateKeyEntry = { armoredKey, passphrase, key: resolved };
+  return resolved;
 }
 
 /**

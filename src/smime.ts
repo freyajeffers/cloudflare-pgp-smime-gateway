@@ -279,6 +279,61 @@ function parseSmimeaRdata(rdata: string): Uint8Array | null {
  *   1. KV cache / pinned cert (`smime-cert:<email>`)
  *   2. DANE SMIMEA (RFC 8162 TYPE53 via Cloudflare DoH)
  */
+/**
+ * Returns true if an X.509 certificate is within its [notBefore, notAfter] validity window.
+ */
+export function isCertificateCurrentlyValid(
+  cert: pkijs.Certificate,
+  now = new Date(),
+): boolean {
+  try {
+    const nb = cert.notBefore?.value;
+    const na = cert.notAfter?.value;
+    if (nb instanceof Date && now.getTime() < nb.getTime()) return false;
+    if (na instanceof Date && now.getTime() > na.getTime()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Exports a parsed PKIjs X.509 certificate as raw DER bytes (for /smime.cer downloads).
+ */
+export function certToDer(cert: pkijs.Certificate): Uint8Array {
+  return new Uint8Array(cert.toSchema().toBER(false));
+}
+
+let cachedSmimeIdentity: {
+  certPem: string;
+  keyPem?: string;
+  certs: pkijs.Certificate[];
+  pkcs8?: Uint8Array;
+} | null = null;
+
+/**
+ * Isolate-level memoized parser for static SMIME_CERT_PEM + SMIME_PRIVATE_KEY_PEM secrets.
+ */
+export function getCachedSmimeIdentity(
+  certPem: string,
+  keyPem?: string,
+): { certs: pkijs.Certificate[]; pkcs8?: Uint8Array } {
+  if (
+    cachedSmimeIdentity &&
+    cachedSmimeIdentity.certPem === certPem &&
+    cachedSmimeIdentity.keyPem === keyPem
+  ) {
+    return {
+      certs: cachedSmimeIdentity.certs,
+      pkcs8: cachedSmimeIdentity.pkcs8,
+    };
+  }
+  const certs = parsePemCertificates(certPem);
+  const pkcs8 = keyPem ? parsePkcs8PrivateKeyPem(keyPem) : undefined;
+  cachedSmimeIdentity = { certPem, keyPem, certs, pkcs8 };
+  return { certs, pkcs8 };
+}
+
 export async function discoverSmimeCertificate(
   email: string,
   options: {
@@ -286,6 +341,7 @@ export async function discoverSmimeCertificate(
     fetchImpl?: typeof fetch;
     daneRequireDnssec?: boolean;
     timeoutMs?: number;
+    negativeCacheTtlSeconds?: number;
   } = {},
 ): Promise<{
   status: "found" | "not_found";
@@ -295,12 +351,14 @@ export async function discoverSmimeCertificate(
   const parsed = parseEmailAddress(email);
   if (!parsed) return { status: "not_found" };
 
+  const missKey = `smime-miss:${parsed.normalized}`;
+
   if (options.kv) {
     try {
       const cachedPem = await options.kv.get(`smime-cert:${parsed.normalized}`);
       if (cachedPem) {
         const certs = parsePemCertificates(cachedPem);
-        if (certs.length > 0) {
+        if (certs.length > 0 && isCertificateCurrentlyValid(certs[0])) {
           return {
             status: "found",
             method: "smime_kv_cache",
@@ -308,10 +366,21 @@ export async function discoverSmimeCertificate(
           };
         }
       }
+      // Check short-TTL negative cache before issuing external DoH request
+      const missSentinel = await options.kv.get(missKey);
+      if (missSentinel === "0") {
+        return { status: "not_found" };
+      }
     } catch {
       // Fall through to DANE SMIMEA
     }
   }
+
+  const recordNegativeMiss = async (): Promise<void> => {
+    if (!options.kv) return;
+    const negTtl = Math.max(60, options.negativeCacheTtlSeconds ?? 1800);
+    await options.kv.put(missKey, "0", { expirationTtl: negTtl }).catch(() => {});
+  };
 
   const ownerName = await computeDaneSmimeaName(parsed.normalized);
   if (!ownerName) return { status: "not_found" };
@@ -322,23 +391,28 @@ export async function discoverSmimeCertificate(
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 5000);
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 2000);
     const res = await fetchFn(url, {
       method: "GET",
       headers: { Accept: "application/dns-json" },
       signal: controller.signal,
     }).finally(() => clearTimeout(timer));
 
-    if (!res.ok) return { status: "not_found" };
+    if (!res.ok) {
+      await recordNegativeMiss();
+      return { status: "not_found" };
+    }
     const json = (await res.json()) as {
       Status?: number;
       AD?: boolean;
       Answer?: Array<{ type?: number; data?: string }>;
     };
     if (json.Status !== 0 || !Array.isArray(json.Answer)) {
+      await recordNegativeMiss();
       return { status: "not_found" };
     }
     if (requireDnssec && json.AD !== true) {
+      await recordNegativeMiss();
       return { status: "not_found" };
     }
 
@@ -348,6 +422,7 @@ export async function discoverSmimeCertificate(
       if (!certDer) continue;
       try {
         const cert = pkijs.Certificate.fromBER(toArrayBuffer(certDer));
+        if (!isCertificateCurrentlyValid(cert)) continue;
         if (options.kv) {
           await options.kv
             .put(`smime-cert:${parsed.normalized}`, certToPem(cert), {
@@ -364,6 +439,7 @@ export async function discoverSmimeCertificate(
     return { status: "not_found" };
   }
 
+  await recordNegativeMiss();
   return { status: "not_found" };
 }
 
@@ -703,16 +779,38 @@ async function verifyCmsSignedData(params: {
     const normalizedSender =
       parseEmailAddress(params.senderEmail)?.normalized ??
       params.senderEmail.toLowerCase();
+    // security fix: reject email-less certificates (must explicitly list sender in SAN or Subject)
     const emailMatches =
-      certEmails.length === 0 || certEmails.includes(normalizedSender);
+      certEmails.length > 0 && certEmails.includes(normalizedSender);
 
-    // Opportunistically cache verified sender S/MIME cert in KV for automatic replies
+    // Opportunistically cache verified sender S/MIME cert in KV with TOFU cache-poisoning guard
     if (verifyRes.signatureVerified && signerCert && emailMatches && params.kv) {
-      await params.kv
-        .put(`smime-cert:${normalizedSender}`, certToPem(signerCert), {
-          expirationTtl: 86400 * 90,
-        })
-        .catch(() => {});
+      let allowOverwrite = true;
+      if (!checkChain) {
+        try {
+          const existingPem = await params.kv.get(`smime-cert:${normalizedSender}`);
+          if (existingPem) {
+            const existingCert = parsePemCertificates(existingPem)[0];
+            if (existingCert) {
+              const existingThumb = await getCertificateThumbprintSha256(existingCert);
+              if (thumbprint && existingThumb !== thumbprint) {
+                // Refuse silent TOFU overwrite when cert thumbprint changed without trusted CA verification
+                allowOverwrite = false;
+              }
+            }
+          }
+        } catch {
+          // Proceed with write if existing entry is unreadable
+        }
+      }
+      if (allowOverwrite && isCertificateCurrentlyValid(signerCert)) {
+        await params.kv
+          .put(`smime-cert:${normalizedSender}`, certToPem(signerCert), {
+            expirationTtl: 86400 * 90,
+          })
+          .catch(() => {});
+        await params.kv.delete(`smime-miss:${normalizedSender}`).catch(() => {});
+      }
     }
 
     let encapsulatedContentBytes: Uint8Array | undefined;
