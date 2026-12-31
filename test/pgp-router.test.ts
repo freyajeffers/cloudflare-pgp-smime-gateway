@@ -1012,10 +1012,11 @@ describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () =>
       cert.subject.typesAndValues.push(...rdn);
       cert.notBefore.value = new Date(Date.now() - 60_000);
       cert.notAfter.value = new Date(Date.now() + 86400_000 * 365);
-      await cert.subjectPublicKeyInfo.importKey(keys.publicKey);
-      await cert.sign(keys.privateKey, "SHA-256");
+      const keyPair = keys as CryptoKeyPair;
+      await cert.subjectPublicKeyInfo.importKey(keyPair.publicKey);
+      await cert.sign(keyPair.privateKey, "SHA-256");
 
-      const pkcs8 = await crypto.subtle.exportKey("pkcs8", keys.privateKey);
+      const pkcs8 = (await crypto.subtle.exportKey("pkcs8", keyPair.privateKey)) as ArrayBuffer;
       const pkcs8B64 = btoa(String.fromCharCode(...new Uint8Array(pkcs8)));
       const privateKeyPem = `-----BEGIN PRIVATE KEY-----\r\n${pkcs8B64}\r\n-----END PRIVATE KEY-----`;
       return { cert, certPem: certToPem(cert), pkcs8, privateKeyPem };

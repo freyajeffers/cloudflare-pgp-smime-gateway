@@ -1523,7 +1523,7 @@ function processLeafPartForToDirective(
   const outHeaderBytes = updateCharsetHeaderToUtf8(split.headerBytes, charset);
   return {
     targetTo,
-    bytes: concatBytes(outHeaderBytes, encoder.encode(split.separator), newBodyBytes),
+    bytes: concatBytes(outHeaderBytes, encoder.encode(split.separator ?? "\r\n\r\n"), newBodyBytes),
     stripped: true,
   };
 }
@@ -1664,7 +1664,7 @@ export function extractAndStripFirstLineToDirective(
       targetTo: foundTarget,
       cleanedEntityBytes: concatBytes(
         split.headerBytes,
-        encoder.encode(split.separator),
+        encoder.encode(split.separator ?? "\r\n\r\n"),
         ...outChunks,
       ),
     };
@@ -1945,7 +1945,7 @@ function processLeafPartForComposeDirectives(
     cc: parsed.cc,
     protocol: parsed.protocol,
     bytes: hasHeaders
-      ? concatBytes(outHeaderBytes, encoder.encode(split.separator), newBodyBytes)
+      ? concatBytes(outHeaderBytes, encoder.encode(split.separator ?? "\r\n\r\n"), newBodyBytes)
       : newBodyBytes,
     stripped: true,
   };
@@ -2082,7 +2082,7 @@ export function extractAndStripComposeDirectives(
       protocol: foundProtocol,
       cleanedEntityBytes: concatBytes(
         split.headerBytes,
-        encoder.encode(split.separator),
+        encoder.encode(split.separator ?? "\r\n\r\n"),
         ...outChunks,
       ),
     };
@@ -2153,7 +2153,7 @@ export function injectProtectedHeadersIntoMimeEntity(
 
   return concatBytes(
     encoder.encode(combinedHeaders),
-    encoder.encode(split.separator),
+    encoder.encode(split.separator ?? "\r\n\r\n"),
     split.bodyBytes,
   );
 }
@@ -2284,7 +2284,7 @@ export function stripEchoedVerificationBanner(
     if (!changed) return entityBytes;
     return concatBytes(
       split.headerBytes,
-      encoder.encode(split.separator),
+      encoder.encode(split.separator ?? "\r\n\r\n"),
       concatBytes(...outChunks),
     );
   }
@@ -2352,7 +2352,7 @@ export function stripEchoedVerificationBanner(
     outHeaderBytes = encoder.encode(updatedHeaders);
   }
 
-  return concatBytes(outHeaderBytes, encoder.encode(split.separator), newBodyBytes);
+  return concatBytes(outHeaderBytes, encoder.encode(split.separator ?? "\r\n\r\n"), newBodyBytes);
 }
 
 /**

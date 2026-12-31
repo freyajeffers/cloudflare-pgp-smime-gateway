@@ -799,11 +799,11 @@ export async function discoverPublicKeyViaWkd(
     "dane",
     "keys_openpgp_org",
   ]);
-  const fastSources = sources.filter((s) => fastSet.has(s));
+  const fastSources = sources.filter((s): s is DiscoverySource => fastSet.has(s as DiscoverySource));
   const slowSources = sources.filter(
-    (s) => !fastSet.has(s) && s !== "autocrypt_cache",
+    (s): s is DiscoverySource => !fastSet.has(s as DiscoverySource) && s !== "autocrypt_cache",
   );
-  const includeAutocrypt = sources.includes("autocrypt_cache");
+  const includeAutocrypt = sources.includes("autocrypt_cache" as DiscoverySource);
 
   if (fastSources.length > 0) {
     const fastResults = await Promise.all(

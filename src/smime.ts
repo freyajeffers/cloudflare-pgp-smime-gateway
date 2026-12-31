@@ -707,7 +707,7 @@ export async function encryptSmimeEnveloped(params: {
   }
   const cipherName = "AES-CBC";
   await enveloped.encrypt(
-    { name: cipherName, length: 256 } as AesKeyGenParams,
+    { name: cipherName, length: 256 } as { name: string; length: number },
     toArrayBuffer(params.payloadBytes),
   );
 
