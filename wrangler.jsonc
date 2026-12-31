@@ -3,20 +3,15 @@
   "name": "pgp-email-router",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-27",
-  // Dual-protocol OpenPGP (RFC 3156) + S/MIME (RFC 8551) bidirectional email gateway .
-  // Outgoing mail is delivered over Resend SMTPS (smtp.resend.com:465 via cloudflare:sockets).
+  // Dual-protocol OpenPGP (RFC 3156) + S/MIME (RFC 8551) multi-domain email gateway .
+  // Serves both pgp.example.com AND pgp.family.example from one Worker while keeping
+  // iCloud Mail untouched on both apex domains.
   //
-  // Both example.com and family.example keep iCloud Mail on their apex MX records.
-  // This Worker runs on the dedicated subdomain pgp.example.com:
-  //   - Cloudflare Email Routing Subdomain: pgp.example.com (with Subaddressing enabled)
-  //   - Literal rules -> Send to Worker `pgp-email-router`:
-  //       1. me@pgp.example.com   (inbound OpenPGP + S/MIME mail)
-  //       2. r@pgp.example.com    (short KV reply tokens: r+<token>@pgp.example.com)
-  //       3. send@pgp.example.com (new outbound mail with To:/Cc:/Protocol: lines)
-  //       4. out@pgp.example.com  (stateless fallback: out+<local>=<domain>@pgp.example.com)
-  //   - Resend Sending Domain: pgp.example.com (DKIM at resend._domainkey.pgp, SPF/MX on send.pgp)
-  //
-  // Recommended KV namespace for short reply tokens, TOFU drift tracking, replay dedupe, S/MIME cert cache, & key caching:
+  // Weekly Monday 14:00 UTC Cron check for OpenPGP & S/MIME key/cert expiration alerts (<=30d / <=7d):
+  "triggers": {
+    "crons": ["0 14 * * 1"]
+  },
+  // Recommended KV namespace for short reply tokens, policies, TOFU drift, replay dedupe, S/MIME cert cache, & key caching:
   // Create with: npx wrangler kv namespace create PGP_ROUTING_KV
   // "kv_namespaces": [
   //   {
@@ -29,6 +24,8 @@
     "RELAY_FROM": "me@pgp.example.com",
     "INBOUND_TARGET_DOMAIN": "example.com",
     "DEFAULT_DESTINATION": "me@example.com",
+    // Multi-domain map served by this single Worker (pgp.example.com + pgp.family.example):
+    "RELAY_DOMAINS_JSON": "{\"pgp.example.com\":{\"relayFrom\":\"me@pgp.example.com\",\"inboundTargetDomain\":\"example.com\",\"defaultDestination\":\"me@example.com\"},\"pgp.family.example\":{\"relayFrom\":\"owner@pgp.family.example\",\"inboundTargetDomain\":\"family.example\",\"defaultDestination\":\"owner@family.example\"}}",
     // "decrypt_to_plaintext" (default), "retain_encryption", OR "reencrypt_smime" (native Apple Mail lock; fails closed)
     "INBOUND_MODE": "decrypt_to_plaintext",
     // "auto" (default: auto-negotiates S/MIME vs OpenPGP in parallel), "pgp", or "smime"
@@ -53,13 +50,14 @@
     "WKD_CACHE_TTL_SECONDS": "3600",
     "NEGATIVE_CACHE_TTL_SECONDS": "900",
     "EMIT_AUTOCRYPT_HEADER": "true",
+    "EMIT_AUTOCRYPT_GOSSIP": "true",
     "SEND_OWNER_DSN_ON_FAILURE": "true",
     // Ordered OpenPGP key discovery waterfall (fast tier raced in parallel, then HKP tier):
     "KEY_DISCOVERY_ORDER": "wkd,dane,keys_openpgp_org,mailvelope,proton_hkp,ubuntu_hkp,autocrypt_cache",
     // Require DNSSEC AD=true for DANE OPENPGPKEY (RFC 7929) & DANE SMIMEA (RFC 8162) lookups:
     "DANE_REQUIRE_DNSSEC": "true",
     "REQUIRE_OUTBOUND_AUTH": "true",
-    "ALLOWED_OUTBOUND_SENDERS": "me@example.com,owner@family.example,owner@external.example",
+    "ALLOWED_OUTBOUND_SENDERS": "me@example.com,owner@family.example,owner@external.example,member@family.example",
     "RESEND_SMTP_HOST": "smtp.resend.com",
     "RESEND_SMTP_PORT": "465"
   }

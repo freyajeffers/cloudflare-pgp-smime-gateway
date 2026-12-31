@@ -55,14 +55,17 @@ import {
   saveReplyTokenRecord,
 } from "./threading.js";
 import type {
+  CorrespondentPolicy,
   Env,
   InboundMode,
   OutboundSendRequest,
   RecipientRouteConfig,
+  RelayDomainConfig,
   ReplyTokenRecord,
   TofuRecord,
 } from "./types.js";
 import {
+  buildAutocryptGossipHeader,
   buildOutboundAutocryptHeader,
   cacheAutocryptKeyFromHeaders,
   discoverPublicKeyViaWkd,
@@ -192,6 +195,264 @@ async function sendOwnerFailureDsn(params: {
     // Best-effort owner notification
   });
 }
+function getEnvStringSecret(env: Env, secretName?: string): string | undefined {
+  if (!secretName) return undefined;
+  const val = env[secretName];
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+/**
+ * Resolves multi-domain relay configuration from `RELAY_DOMAINS_JSON`,
+ * falling back cleanly to single-domain `RELAY_DOMAIN` / `RELAY_FROM` / `DEFAULT_DESTINATION`.
+ */
+export function getRelayDomainConfig(
+  domain: string,
+  env: Env,
+): (RelayDomainConfig & { domain: string }) | null {
+  const target = domain.trim().toLowerCase();
+  if (!target) return null;
+
+  if (env.RELAY_DOMAINS_JSON) {
+    try {
+      const map = JSON.parse(env.RELAY_DOMAINS_JSON) as Record<
+        string,
+        RelayDomainConfig
+      >;
+      for (const [k, v] of Object.entries(map)) {
+        if (k.trim().toLowerCase() === target && v?.relayFrom && v?.defaultDestination) {
+          return { ...v, domain: target };
+        }
+      }
+    } catch {
+      // Ignore malformed RELAY_DOMAINS_JSON and fall back to primary domain
+    }
+  }
+
+  if (target === env.RELAY_DOMAIN.toLowerCase()) {
+    return {
+      domain: target,
+      relayFrom: env.RELAY_FROM,
+      inboundTargetDomain: env.INBOUND_TARGET_DOMAIN,
+      defaultDestination: env.DEFAULT_DESTINATION,
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves per-correspondent policy overrides from KV:
+ *   1. Exact address: `policy:<normalized_email>`
+ *   2. Domain wildcard: `policy:@<domain>`
+ */
+export async function resolveCorrespondentPolicy(
+  email: string,
+  kv?: KVNamespace,
+): Promise<CorrespondentPolicy | null> {
+  if (!kv) return null;
+  const parsed = parseEmailAddress(email);
+  if (!parsed) return null;
+  try {
+    const exact = await kv.get<CorrespondentPolicy>(
+      `policy:${parsed.normalized}`,
+      "json",
+    );
+    const domainPol = await kv.get<CorrespondentPolicy>(
+      `policy:@${parsed.domain}`,
+      "json",
+    );
+    if (!exact && !domainPol) return null;
+    return { ...(domainPol ?? {}), ...(exact ?? {}) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves an authenticated outbound sender's household/multi-user identity via KV `sender:<email>` -> `route:<relay>`.
+ */
+async function resolveOutboundSenderRoute(
+  senderEmail: string,
+  kv?: KVNamespace,
+): Promise<{ routeKey: string; route: RecipientRouteConfig } | null> {
+  if (!kv) return null;
+  const norm = parseEmailAddress(senderEmail)?.normalized ?? senderEmail.toLowerCase();
+  try {
+    const routeKey = await kv.get(`sender:${norm}`);
+    if (!routeKey) return null;
+    const cleanKey = routeKey.startsWith("route:") ? routeKey : `route:${routeKey}`;
+    const route = await kv.get<RecipientRouteConfig>(cleanKey, "json");
+    if (!route) return null;
+    return { routeKey: cleanKey, route };
+  } catch {
+    return null;
+  }
+}
+
+function resolveSenderIdentityFromRoute(
+  route: RecipientRouteConfig | undefined,
+  env: Env,
+): NonNullable<OutboundSendRequest["senderIdentity"]> | undefined {
+  if (!route) return undefined;
+  const pgpPrivateKeyArmored =
+    getEnvStringSecret(env, route.privateKeySecret) || route.privateKeyArmored;
+  const smimePrivateKeyPem =
+    getEnvStringSecret(env, route.smimePrivateKeySecret) || route.smimePrivateKeyPem;
+  if (
+    !pgpPrivateKeyArmored &&
+    !route.publicKeyArmored &&
+    !route.smimeCertPem &&
+    !smimePrivateKeyPem
+  ) {
+    return undefined;
+  }
+  return {
+    pgpPublicKeyArmored: route.publicKeyArmored,
+    pgpPrivateKeyArmored,
+    pgpPrivateKeyPassphrase:
+      getEnvStringSecret(env, route.privateKeyPassphrase) ||
+      route.privateKeyPassphrase,
+    smimeCertPem: route.smimeCertPem,
+    smimePrivateKeyPem,
+  };
+}
+
+/**
+ * Verifies Resend / Svix webhook HMAC-SHA256 signature headers using Web Crypto.
+ * Expects `svix-id`, `svix-timestamp`, and `svix-signature` headers + `RESEND_WEBHOOK_SECRET` (`whsec_...`).
+ */
+export async function verifySvixSignature(
+  rawBody: string,
+  headers: Headers,
+  secret: string,
+  nowMs = Date.now(),
+): Promise<{ valid: boolean; svixId?: string; reason?: string }> {
+  const svixId = headers.get("svix-id")?.trim();
+  const svixTs = headers.get("svix-timestamp")?.trim();
+  const svixSig = headers.get("svix-signature")?.trim();
+  if (!svixId || !svixTs || !svixSig) {
+    return { valid: false, reason: "Missing Svix signature headers" };
+  }
+  const tsSec = Number.parseInt(svixTs, 10);
+  if (!Number.isFinite(tsSec) || Math.abs(nowMs / 1000 - tsSec) > 300) {
+    return { valid: false, svixId, reason: "Webhook timestamp outside 5-minute tolerance" };
+  }
+
+  const keyB64 = secret.startsWith("whsec_") ? secret.slice(6) : secret;
+  let keyBytes: Uint8Array;
+  try {
+    keyBytes = base64ToBytes(keyB64);
+  } catch {
+    return { valid: false, svixId, reason: "Invalid webhook secret encoding" };
+  }
+
+  const signedContent = `${svixId}.${svixTs}.${rawBody}`;
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes.buffer.slice(keyBytes.byteOffset, keyBytes.byteOffset + keyBytes.byteLength) as ArrayBuffer,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuf = new Uint8Array(
+    await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(signedContent)),
+  );
+  const expectedB64 = bytesToBase64(sigBuf);
+
+  const candidates = svixSig.split(/\s+/).filter(Boolean);
+  for (const cand of candidates) {
+    const [ver, val] = cand.split(",", 2);
+    if (ver === "v1" && val && timingSafeEqualString(val, expectedB64)) {
+      return { valid: true, svixId };
+    }
+  }
+  return { valid: false, svixId, reason: "Signature mismatch" };
+}
+
+/**
+ * Weekly Cron expiry monitor: checks OpenPGP key & S/MIME certificate remaining validity days
+ * and sends a deduplicated plaintext alert via Resend at <=30d (warning), <=7d (critical), or expired.
+ */
+export async function runScheduledExpiryCheck(
+  env: Env,
+  deps?: RuntimeDeps,
+): Promise<{ alertsSent: string[] }> {
+  const alertsSent: string[] = [];
+  const checkAndAlert = async (
+    kind: "pgp" | "smime",
+    idLabel: string,
+    daysRemaining: number | null,
+    expiresIso: string | null,
+  ) => {
+    if (daysRemaining === null || daysRemaining > 30) return;
+    const tier =
+      daysRemaining <= 0 ? "expired" : daysRemaining <= 7 ? "crit_7d" : "warn_30d";
+    const dedupKey = `__ops:alert:${kind}:${idLabel.slice(0, 16)}:${tier}`;
+    if (env.PGP_ROUTING_KV) {
+      const already = await env.PGP_ROUTING_KV.get(dedupKey).catch(() => null);
+      if (already) return;
+    }
+
+    await sendOwnerFailureDsn({
+      env,
+      deps,
+      reason: `${kind.toUpperCase()} credential ${tier} (${daysRemaining}d left, expires ${expiresIso ?? "unknown"})`,
+      targetTo: env.DEFAULT_DESTINATION,
+      originalSubject: `[Expiry Alert] ${kind.toUpperCase()} key/cert on ${env.RELAY_DOMAIN}`,
+      remediationHint:
+        kind === "pgp"
+          ? "Extend/rotate your OpenPGP key, set PGP_PRIVATE_KEY_PREV to the old key during rollover, and update PGP_PUBLIC_KEY + PGP_PRIVATE_KEY."
+          : "Renew your S/MIME certificate, set SMIME_PRIVATE_KEY_PEM_PREV during rollover, and update SMIME_CERT_PEM + SMIME_PRIVATE_KEY_PEM + DANE SMIMEA.",
+    });
+
+    if (env.PGP_ROUTING_KV) {
+      await env.PGP_ROUTING_KV
+        .put(dedupKey, new Date().toISOString(), { expirationTtl: 86400 * 14 })
+        .catch(() => {});
+    }
+    alertsSent.push(`${kind}:${tier}`);
+  };
+
+  if (env.PGP_PUBLIC_KEY) {
+    try {
+      const info = await getCachedPublicKeyInfo(env.PGP_PUBLIC_KEY);
+      const days = info.expirationDate
+        ? Math.floor((info.expirationDate.getTime() - Date.now()) / 86400000)
+        : null;
+      await checkAndAlert(
+        "pgp",
+        info.fingerprint,
+        days,
+        info.expirationDate?.toISOString().slice(0, 10) ?? null,
+      );
+    } catch {
+      // Ignore parse errors during cron
+    }
+  }
+
+  if (env.SMIME_CERT_PEM) {
+    try {
+      const leaf = getCachedSmimeIdentity(env.SMIME_CERT_PEM).certs[0];
+      if (leaf) {
+        const thumb = await getCertificateThumbprintSha256(leaf);
+        const notAfter = leaf.notAfter?.value ?? null;
+        const days = notAfter
+          ? Math.floor((notAfter.getTime() - Date.now()) / 86400000)
+          : null;
+        await checkAndAlert(
+          "smime",
+          thumb,
+          days,
+          notAfter?.toISOString().slice(0, 10) ?? null,
+        );
+      }
+    } catch {
+      // Ignore parse errors during cron
+    }
+  }
+
+  return { alertsSent };
+}
+
 
 export interface RuntimeDeps {
   fetchImpl?: typeof fetch;
@@ -278,9 +539,12 @@ export async function parseOutboundEmailTrigger(
   reason?: string;
   storedReply?: ReplyTokenRecord | null;
   cleanedEntityBytes?: Uint8Array;
+  relayDomain?: string;
+  senderRoute?: RecipientRouteConfig;
 } | null> {
   const parsedTo = parseEmailAddress(message.to);
-  if (!parsedTo || parsedTo.domain !== env.RELAY_DOMAIN.toLowerCase()) {
+  const domainCfg = parsedTo ? getRelayDomainConfig(parsedTo.domain, env) : null;
+  if (!parsedTo || !domainCfg) {
     return null;
   }
 
@@ -354,15 +618,28 @@ export async function parseOutboundEmailTrigger(
     targetToList = [targetTo];
   }
 
-  const allowed = (env.ALLOWED_OUTBOUND_SENDERS || "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
+  const allowed = new Set<string>(
+    [
+      ...(env.ALLOWED_OUTBOUND_SENDERS || "").split(","),
+      ...(domainCfg.allowedSenders ?? []),
+    ]
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
 
   const senderNormalized =
     parseEmailAddress(message.from)?.normalized ?? message.from.toLowerCase();
 
-  if (!allowed.includes(senderNormalized)) {
+  const senderMapping = await resolveOutboundSenderRoute(
+    senderNormalized,
+    env.PGP_ROUTING_KV,
+  );
+  const senderRoute = senderMapping?.route;
+  if (senderRoute?.allowedSenders) {
+    for (const s of senderRoute.allowedSenders) allowed.add(s.trim().toLowerCase());
+  }
+
+  if (!allowed.has(senderNormalized) && !senderRoute) {
     return {
       targetTo,
       targetToList,
@@ -370,6 +647,7 @@ export async function parseOutboundEmailTrigger(
       protocolOverride,
       authorized: false,
       reason: `Sender ${senderNormalized} is not in ALLOWED_OUTBOUND_SENDERS`,
+      relayDomain: domainCfg.domain,
     };
   }
 
@@ -394,6 +672,8 @@ export async function parseOutboundEmailTrigger(
     authorized: true,
     storedReply,
     cleanedEntityBytes,
+    relayDomain: domainCfg.domain,
+    senderRoute,
   };
 }
 
@@ -428,6 +708,16 @@ async function resolveInboundRoute(
     verifySender: true,
   };
 
+  const domainCfg = parsed ? getRelayDomainConfig(parsed.domain, env) : null;
+  const plusIdx = parsed ? parsed.localPart.indexOf("+") : -1;
+  const subTag = parsed && plusIdx !== -1 ? parsed.localPart.slice(plusIdx) : "";
+  const spliceTag = (dest: string, preserve?: boolean): string => {
+    if (!subTag || preserve === false) return dest;
+    const destParsed = parseEmailAddress(dest);
+    if (!destParsed || destParsed.localPart.includes("+")) return dest;
+    return `${destParsed.localPart}${subTag}@${destParsed.domain}`;
+  };
+
   if (env.PGP_ROUTING_KV) {
     const exact = await env.PGP_ROUTING_KV.get<RecipientRouteConfig>(
       `route:${normalized}`,
@@ -437,22 +727,27 @@ async function resolveInboundRoute(
       return { ...defaults, ...exact };
     }
 
-    if (parsed && parsed.localPart.includes("+")) {
-      const baseLocal = parsed.localPart.split("+")[0];
+    if (parsed && plusIdx !== -1) {
+      const baseLocal = parsed.localPart.slice(0, plusIdx);
       const baseRoute = await env.PGP_ROUTING_KV.get<RecipientRouteConfig>(
         `route:${baseLocal}@${parsed.domain}`,
         "json",
       );
       if (baseRoute) {
-        return { ...defaults, ...baseRoute };
+        return {
+          ...defaults,
+          ...baseRoute,
+          destination: spliceTag(baseRoute.destination, baseRoute.preserveSubaddress),
+        };
       }
     }
   }
 
-  let destination = env.DEFAULT_DESTINATION;
-  if (parsed && env.INBOUND_TARGET_DOMAIN && parsed.localPart !== "pgp-relay") {
-    const baseLocal = parsed.localPart.split("+")[0];
-    destination = `${baseLocal}@${env.INBOUND_TARGET_DOMAIN.toLowerCase()}`;
+  const targetDomain = domainCfg?.inboundTargetDomain ?? env.INBOUND_TARGET_DOMAIN;
+  let destination = domainCfg?.defaultDestination ?? env.DEFAULT_DESTINATION;
+  if (parsed && targetDomain && parsed.localPart !== "pgp-relay") {
+    const baseLocal = plusIdx !== -1 ? parsed.localPart.slice(0, plusIdx) : parsed.localPart;
+    destination = `${baseLocal}${subTag}@${targetDomain.toLowerCase()}`;
   }
 
   if (!destination) {
@@ -507,6 +802,32 @@ export async function processOutboundEmail(
   // For multi-recipient group threads (multiple To: or any Cc:), encrypt & deliver per recipient
   // so heterogeneous PGP + S/MIME recipients each receive valid ciphertext in the same group thread.
   if (allRecipients.length > 1) {
+    // Autocrypt-Gossip: pre-discover peer OpenPGP keys for encrypted group threads
+    const emitGossip = (env.EMIT_AUTOCRYPT_GOSSIP ?? "true") !== "false";
+    const gossipHeadersByPeer = new Map<string, string>();
+    if (emitGossip && (req.encrypt ?? true)) {
+      const peerLookups = await Promise.all(
+        allRecipients.map(async (rcpt) => {
+          const res = await discoverPublicKeyViaWkd(rcpt, {
+            kv: env.PGP_ROUTING_KV,
+            cacheTtlSeconds: Number(env.WKD_CACHE_TTL_SECONDS) || 3600,
+            negativeCacheTtlSeconds: Number(env.NEGATIVE_CACHE_TTL_SECONDS) || 900,
+            checkUsability: true,
+            fetchImpl: deps?.fetchImpl,
+            discoveryOrder: parseDiscoveryOrder(env.KEY_DISCOVERY_ORDER),
+            daneRequireDnssec: (env.DANE_REQUIRE_DNSSEC ?? "true") !== "false",
+          }).catch(() => null);
+          return { rcpt, res };
+        }),
+      );
+      for (const { rcpt, res } of peerLookups) {
+        if (res?.status === "found" && res.publicKeyBytes) {
+          const hdr = buildAutocryptGossipHeader(rcpt, res.publicKeyBytes);
+          if (hdr) gossipHeadersByPeer.set(rcpt.toLowerCase(), hdr);
+        }
+      }
+    }
+
     let lastRes: {
       protocol: "pgp" | "smime";
       mode: "encrypted_and_signed" | "encrypted_only" | "signed_only" | "plaintext";
@@ -515,6 +836,9 @@ export async function processOutboundEmail(
       messageId: string;
     } | null = null;
     for (const singleRcpt of allRecipients) {
+      const peerGossip = Array.from(gossipHeadersByPeer.entries())
+        .filter(([addr]) => addr !== singleRcpt.toLowerCase())
+        .map(([, hdr]) => hdr);
       lastRes = await processSingleRecipientOutbound(
         {
           ...req,
@@ -526,6 +850,7 @@ export async function processOutboundEmail(
         ccHeaderValue,
         env,
         deps,
+        peerGossip,
       );
     }
     return lastRes!;
@@ -551,6 +876,7 @@ async function processSingleRecipientOutbound(
   ccHeaderValue: string | undefined,
   env: Env,
   deps?: RuntimeDeps,
+  gossipHeaders: string[] = [],
 ): Promise<{
   protocol: "pgp" | "smime";
   mode: "encrypted_and_signed" | "encrypted_only" | "signed_only" | "plaintext";
@@ -561,13 +887,31 @@ async function processSingleRecipientOutbound(
   const fromAddress = sanitizeHeaderValue(req.from || env.RELAY_FROM);
   const toAddress = sanitizeHeaderValue(req.to);
   const subject = sanitizeHeaderValue(req.subject || "(no subject)");
-  const protocolPref = req.protocol ?? env.OUTBOUND_PROTOCOL ?? "auto";
-  const hasSmimeIdentity = Boolean(env.SMIME_CERT_PEM && env.SMIME_PRIVATE_KEY_PEM);
-  const shouldSign = req.sign ?? Boolean(env.PGP_PRIVATE_KEY || hasSmimeIdentity);
+
+  // per-correspondent policy override (precedence: explicit req > policy:<email> > policy:@<domain> > env)
+  const corrPolicy = await resolveCorrespondentPolicy(toAddress, env.PGP_ROUTING_KV);
+  const protocolPref =
+    req.protocol ?? corrPolicy?.outboundProtocol ?? env.OUTBOUND_PROTOCOL ?? "auto";
+  const effectiveSmimeCertPem = req.senderIdentity?.smimeCertPem || env.SMIME_CERT_PEM;
+  const effectiveSmimeKeyPem =
+    req.senderIdentity?.smimePrivateKeyPem || env.SMIME_PRIVATE_KEY_PEM;
+  const effectivePgpPubKey = req.senderIdentity?.pgpPublicKeyArmored || env.PGP_PUBLIC_KEY;
+  const effectivePgpPrivKey =
+    req.senderIdentity?.pgpPrivateKeyArmored || env.PGP_PRIVATE_KEY;
+  const effectivePgpPass =
+    req.senderIdentity?.pgpPrivateKeyPassphrase ?? env.PGP_PRIVATE_KEY_PASSPHRASE;
+
+  const hasSmimeIdentity = Boolean(effectiveSmimeCertPem && effectiveSmimeKeyPem);
+  const shouldSign = req.sign ?? Boolean(effectivePgpPrivKey || hasSmimeIdentity);
   const shouldEncrypt = req.encrypt ?? true;
   const requireEncryption =
-    req.requireEncryption ?? env.OUTBOUND_REQUIRE_ENCRYPTION === "true";
-  const protectSubject = req.protectSubject ?? env.PROTECT_SUBJECT === "true";
+    req.requireEncryption ??
+    corrPolicy?.requireEncryption ??
+    env.OUTBOUND_REQUIRE_ENCRYPTION === "true";
+  const protectSubject =
+    req.protectSubject ??
+    corrPolicy?.protectSubject ??
+    env.PROTECT_SUBJECT === "true";
 
   const negCacheTtl = Number(env.NEGATIVE_CACHE_TTL_SECONDS) || 900;
   const maxOutboundWireBytes =
@@ -645,8 +989,8 @@ async function processSingleRecipientOutbound(
         const messageId = req.messageId;
         const dateHeader = new Date().toUTCString();
         const outboundReplyTo = req.replyTo || fromAddress;
-        const cachedSmime = env.SMIME_CERT_PEM
-          ? getCachedSmimeIdentity(env.SMIME_CERT_PEM, env.SMIME_PRIVATE_KEY_PEM)
+        const cachedSmime = effectiveSmimeCertPem
+          ? getCachedSmimeIdentity(effectiveSmimeCertPem, effectiveSmimeKeyPem)
           : { certs: [], pkcs8: undefined };
         const smimeCerts = cachedSmime.certs;
         const signerCert = smimeCerts[0];
@@ -812,31 +1156,33 @@ async function processSingleRecipientOutbound(
     }
   }
 
-  // 2. Load private signing key
+  // 2. Load private signing key (supports per-user household identity)
   let signingKey: openpgp.PrivateKey | undefined;
   if (shouldSign) {
-    if (!env.PGP_PRIVATE_KEY) {
+    if (!effectivePgpPrivKey) {
       throw new Error(
         "Signing requested but PGP_PRIVATE_KEY secret is not configured",
       );
     }
-    signingKey = await loadPrivateKey(
-      env.PGP_PRIVATE_KEY,
-      env.PGP_PRIVATE_KEY_PASSPHRASE,
-    );
+    signingKey = await loadPrivateKey(effectivePgpPrivKey, effectivePgpPass);
   }
 
-  // 3. Build binary-safe inner MIME entity
+  // 3. Build binary-safe inner MIME entity (with Protected Headers + Autocrypt-Gossip when encrypting)
+  const innerProtectedList: string[] = [];
+  if (recipientKey && protectSubject) {
+    innerProtectedList.push(
+      `Subject: ${subject}`,
+      `From: ${fromAddress}`,
+      `To: ${toAddress}`,
+    );
+  }
+  if (recipientKey && gossipHeaders.length > 0) {
+    innerProtectedList.push(...gossipHeaders);
+  }
   const protectedHeaders =
-    recipientKey && protectSubject
-      ? [
-          `Subject: ${subject}`,
-          `From: ${fromAddress}`,
-          `To: ${toAddress}`,
-        ]
-      : undefined;
+    innerProtectedList.length > 0 ? innerProtectedList : undefined;
 
-  const innerEntityBytes = req.rawMimeEntityBase64
+  let innerEntityBytes = req.rawMimeEntityBase64
     ? base64ToBytes(req.rawMimeEntityBase64)
     : buildStructuredMimeEntityBytes({
         text: req.text,
@@ -844,6 +1190,15 @@ async function processSingleRecipientOutbound(
         attachments: req.attachments,
         protectedHeaders,
       });
+
+  // If rawMimeEntityBase64 was provided (e.g. email-triggered group send@) and we have gossip headers, prepend them
+  if (req.rawMimeEntityBase64 && recipientKey && gossipHeaders.length > 0) {
+    const gossipPrefix = new TextEncoder().encode(`${gossipHeaders.join("\r\n")}\r\n`);
+    const merged = new Uint8Array(gossipPrefix.byteLength + innerEntityBytes.byteLength);
+    merged.set(gossipPrefix, 0);
+    merged.set(innerEntityBytes, gossipPrefix.byteLength);
+    innerEntityBytes = merged;
+  }
 
   const messageId = req.messageId;
   const dateHeader = new Date().toUTCString();
@@ -856,11 +1211,11 @@ async function processSingleRecipientOutbound(
   }
   if (
     (env.EMIT_AUTOCRYPT_HEADER ?? "true") !== "false" &&
-    env.PGP_PUBLIC_KEY
+    effectivePgpPubKey
   ) {
     const autocryptVal = await buildOutboundAutocryptHeader(
       fromAddress,
-      env.PGP_PUBLIC_KEY,
+      effectivePgpPubKey,
       "mutual",
     );
     if (autocryptVal) {
@@ -1097,18 +1452,33 @@ export async function handleEmailEvent(
 
     // Restore exact external In-Reply-To & preserve full References chain (including Apple Mail's Message-ID)
     // so both Apple Mail and the external recipient stay in ONE single thread.
+    const activeOutboundDomain =
+      outboundTrigger.relayDomain ||
+      outboundTrigger.storedReply?.relayDomain ||
+      env.RELAY_DOMAIN;
+    const outboundDomainCfg = getRelayDomainConfig(activeOutboundDomain, env);
+    const activeFrom =
+      outboundTrigger.storedReply?.recipientAlias ||
+      outboundTrigger.senderRoute?.relayFrom ||
+      outboundDomainCfg?.relayFrom ||
+      env.RELAY_FROM;
+    const resolvedSenderIdentity = resolveSenderIdentityFromRoute(
+      outboundTrigger.senderRoute,
+      env,
+    );
+
     const outboundThread = buildOutboundThreadHeaders({
       incomingMessageId: message.headers.get("message-id"),
       incomingInReplyTo: message.headers.get("in-reply-to"),
       incomingReferences: message.headers.get("references"),
-      relayDomain: env.RELAY_DOMAIN,
+      relayDomain: activeOutboundDomain,
       storedReply: outboundTrigger.storedReply,
     });
 
     try {
       await processOutboundEmail(
         {
-          from: env.RELAY_FROM,
+          from: activeFrom,
           to: outboundTrigger.targetToList,
           cc: outboundTrigger.targetCcList.length > 0 ? outboundTrigger.targetCcList : undefined,
           subject: originalSubject,
@@ -1116,7 +1486,8 @@ export async function handleEmailEvent(
           rawMimeEntityBase64: bytesToBase64(innerEntityBytes),
           inReplyTo: outboundThread.inReplyTo,
           references: outboundThread.references,
-          replyTo: env.RELAY_FROM,
+          replyTo: activeFrom,
+          senderIdentity: resolvedSenderIdentity,
         },
         env,
         deps,
@@ -1196,21 +1567,57 @@ export async function handleEmailEvent(
   // Compute automatic Reply-To / From rewriting:
   // Uses short KV token `r+<token>@<RELAY_DOMAIN>` when PGP_ROUTING_KV is bound (unless REPLY_ADDRESS_STYLE="encoded_out"),
   // otherwise falls back cleanly to stateless `out+<local>=<domain>@<RELAY_DOMAIN>`.
+  // Apply per-correspondent inbound policy overrides (`policy:<sender>` / `policy:@<domain>`)
+  const inboundPolicy = await resolveCorrespondentPolicy(
+    senderForWkd,
+    env.PGP_ROUTING_KV,
+  );
+  if (inboundPolicy?.injectBanner !== undefined) {
+    route.injectBanner = inboundPolicy.injectBanner;
+  }
+  if (inboundPolicy?.verifySender !== undefined) {
+    route.verifySender = inboundPolicy.verifySender;
+  }
+  if (inboundPolicy?.protectSubject !== undefined) {
+    route.protectSubject = inboundPolicy.protectSubject;
+  }
+
+  const parsedInboundTo = parseEmailAddress(message.to);
+  const activeInboundDomain = parsedInboundTo?.domain || env.RELAY_DOMAIN;
+  const inboundDomainCfg = getRelayDomainConfig(activeInboundDomain, env);
+  const activeRelayFrom =
+    route.relayFrom || inboundDomainCfg?.relayFrom || env.RELAY_FROM;
+  const recipientBaseEmail = parsedInboundTo
+    ? `${parsedInboundTo.localPart.split("+")[0]}@${parsedInboundTo.domain}`
+    : undefined;
+  const recipientAlias =
+    parsedInboundTo && parsedInboundTo.localPart.includes("+")
+      ? parsedInboundTo.normalized
+      : undefined;
+
   const replyStyle = env.REPLY_ADDRESS_STYLE || "auto";
   const useShortToken =
     Boolean(env.PGP_ROUTING_KV) &&
     (replyStyle === "auto" || replyStyle === "short_token");
 
   let autoReplyAddr: string;
+  let computedShortToken: string | undefined;
   if (useShortToken) {
-    const shortToken = await computeShortReplyToken(senderForWkd, env.RELAY_DOMAIN);
-    autoReplyAddr = encodeShortReplyAddress(shortToken, env.RELAY_DOMAIN);
+    computedShortToken = await computeShortReplyToken(
+      senderForWkd,
+      activeInboundDomain,
+      recipientBaseEmail,
+    );
+    autoReplyAddr = encodeShortReplyAddress(computedShortToken, activeInboundDomain);
     await saveReplyTokenRecord(
       env.PGP_ROUTING_KV,
-      shortToken,
+      computedShortToken,
       {
         targetTo: senderForWkd,
         senderDisplayName: originalFromHeader,
+        ownerRoute: recipientBaseEmail,
+        recipientAlias,
+        relayDomain: activeInboundDomain,
         originalMessageId: inboundThread.originalMessageId,
         originalReferences: inboundThread.references,
         subject: originalSubject,
@@ -1219,18 +1626,18 @@ export async function handleEmailEvent(
       Number(env.REPLY_TOKEN_TTL_SECONDS) || 7776000,
     );
   } else {
-    autoReplyAddr = encodeOutboundReplyAddress(senderForWkd, env.RELAY_DOMAIN);
+    autoReplyAddr = encodeOutboundReplyAddress(senderForWkd, activeInboundDomain);
   }
 
   const rewrittenFromHeader = route.rewriteReplyAddress
     ? buildRewrittenSenderHeader(originalFromHeader, autoReplyAddr, "(PGP)")
-    : buildRelayFromHeader(originalFromHeader, env.RELAY_FROM);
+    : buildRelayFromHeader(originalFromHeader, activeRelayFrom);
   const rewrittenReplyToHeader = route.rewriteReplyAddress
     ? buildRewrittenSenderHeader(originalFromHeader, autoReplyAddr)
     : message.headers.get("reply-to") || originalFromHeader;
   const envelopeFromForResend = route.rewriteReplyAddress
     ? autoReplyAddr
-    : env.RELAY_FROM;
+    : activeRelayFrom;
 
   // Mode 1: RETAIN ENCRYPTION (optional)
   if (route.inboundMode === "retain_encryption") {
@@ -1332,37 +1739,63 @@ export async function handleEmailEvent(
   let inboundResult: import("./types.js").InboundProcessResult;
 
   if (smimeKind) {
-    const smimeCerts = env.SMIME_CERT_PEM
-      ? parsePemCertificates(env.SMIME_CERT_PEM)
-      : [];
-    const smimePkcs8 = env.SMIME_PRIVATE_KEY_PEM
-      ? parsePkcs8PrivateKeyPem(env.SMIME_PRIVATE_KEY_PEM)
-      : undefined;
+    const routeSmimeCertPem = route.smimeCertPem || env.SMIME_CERT_PEM;
+    const routeSmimeKeyPem =
+      getEnvStringSecret(env, route.smimePrivateKeySecret) ||
+      route.smimePrivateKeyPem ||
+      env.SMIME_PRIVATE_KEY_PEM;
+    const smimeIdentity = routeSmimeCertPem
+      ? getCachedSmimeIdentity(routeSmimeCertPem, routeSmimeKeyPem)
+      : { certs: [], pkcs8: undefined };
     const trustedCaCerts = env.SMIME_TRUSTED_CA_PEM
       ? parsePemCertificates(env.SMIME_TRUSTED_CA_PEM)
       : undefined;
 
-    inboundResult = await decryptAndVerifyInboundSmime({
-      contentType,
-      contentTransferEncoding: message.headers.get("content-transfer-encoding") || undefined,
-      bodyBytes,
-      senderEmail: senderForWkd,
-      recipientCert: smimeCerts[0],
-      recipientPrivateKeyPkcs8: smimePkcs8,
-      trustedCaCerts,
-      kv: env.PGP_ROUTING_KV,
-    });
+    try {
+      inboundResult = await decryptAndVerifyInboundSmime({
+        contentType,
+        contentTransferEncoding: message.headers.get("content-transfer-encoding") || undefined,
+        bodyBytes,
+        senderEmail: senderForWkd,
+        recipientCert: smimeIdentity.certs[0],
+        recipientPrivateKeyPkcs8: smimeIdentity.pkcs8,
+        trustedCaCerts,
+        kv: env.PGP_ROUTING_KV,
+      });
+    } catch (primarySmimeErr) {
+      // Zero-downtime dual-key rotation: retry once with SMIME_PRIVATE_KEY_PEM_PREV
+      if (env.SMIME_PRIVATE_KEY_PEM_PREV && (env.SMIME_CERT_PEM_PREV || routeSmimeCertPem)) {
+        const prevCerts = parsePemCertificates(
+          env.SMIME_CERT_PEM_PREV || routeSmimeCertPem!,
+        );
+        const prevPkcs8 = parsePkcs8PrivateKeyPem(env.SMIME_PRIVATE_KEY_PEM_PREV);
+        inboundResult = await decryptAndVerifyInboundSmime({
+          contentType,
+          contentTransferEncoding: message.headers.get("content-transfer-encoding") || undefined,
+          bodyBytes,
+          senderEmail: senderForWkd,
+          recipientCert: prevCerts[0],
+          recipientPrivateKeyPkcs8: prevPkcs8,
+          trustedCaCerts,
+          kv: env.PGP_ROUTING_KV,
+        });
+      } else {
+        throw primarySmimeErr;
+      }
+    }
 
     // Record preferredProtocol="smime" in KV reply token so hitting Reply in Apple Mail auto-replies in S/MIME
-    if (useShortToken && env.PGP_ROUTING_KV) {
-      const shortToken = await computeShortReplyToken(senderForWkd, env.RELAY_DOMAIN);
+    if (useShortToken && computedShortToken && env.PGP_ROUTING_KV) {
       await saveReplyTokenRecord(
         env.PGP_ROUTING_KV,
-        shortToken,
+        computedShortToken,
         {
           targetTo: senderForWkd,
           senderDisplayName: originalFromHeader,
           preferredProtocol: "smime",
+          ownerRoute: recipientBaseEmail,
+          recipientAlias,
+          relayDomain: activeInboundDomain,
           originalMessageId: inboundThread.originalMessageId,
           originalReferences: inboundThread.references,
           subject: inboundResult.restoredSubject || originalSubject,
@@ -1372,23 +1805,48 @@ export async function handleEmailEvent(
       );
     }
   } else {
-    const privateKeyArmored = route.privateKeyArmored || env.PGP_PRIVATE_KEY;
+    const privateKeyArmored =
+      getEnvStringSecret(env, route.privateKeySecret) ||
+      route.privateKeyArmored ||
+      env.PGP_PRIVATE_KEY;
     if (!privateKeyArmored) {
       throw new Error("decrypt_to_plaintext mode requires PGP_PRIVATE_KEY");
     }
     const privateKey = await loadPrivateKey(
       privateKeyArmored,
-      route.privateKeyPassphrase ?? env.PGP_PRIVATE_KEY_PASSPHRASE,
+      getEnvStringSecret(env, route.privateKeyPassphrase) ??
+        route.privateKeyPassphrase ??
+        env.PGP_PRIVATE_KEY_PASSPHRASE,
     );
 
-    inboundResult = await decryptAndVerifyInboundEmail({
-      contentType,
-      bodyBytes,
-      senderEmail: senderForWkd,
-      privateKey,
-      verifySender: route.verifySender !== false,
-      wkdOptions,
-    });
+    try {
+      inboundResult = await decryptAndVerifyInboundEmail({
+        contentType,
+        bodyBytes,
+        senderEmail: senderForWkd,
+        privateKey,
+        verifySender: route.verifySender !== false,
+        wkdOptions,
+      });
+    } catch (primaryPgpErr) {
+      // Zero-downtime dual-key rotation: retry once with PGP_PRIVATE_KEY_PREV
+      if (env.PGP_PRIVATE_KEY_PREV) {
+        const prevKey = await loadPrivateKey(
+          env.PGP_PRIVATE_KEY_PREV,
+          env.PGP_PRIVATE_KEY_PREV_PASSPHRASE,
+        );
+        inboundResult = await decryptAndVerifyInboundEmail({
+          contentType,
+          bodyBytes,
+          senderEmail: senderForWkd,
+          privateKey: prevKey,
+          verifySender: route.verifySender !== false,
+          wkdOptions,
+        });
+      } else {
+        throw primaryPgpErr;
+      }
+    }
   }
 
   // If unencrypted AND neither Reply-To rewriting nor banner injection is active, pass through via forward()
@@ -1602,7 +2060,8 @@ export default {
       (url.pathname === "/" ||
         url.pathname === "/key.asc" ||
         url.pathname === "/smime.cer" ||
-        url.pathname === "/smime.pem")
+        url.pathname === "/smime.pem" ||
+        url.pathname === "/contact.vcf")
     ) {
       const publicCacheHeaders = {
         "Cache-Control": "public, max-age=3600",
@@ -1657,6 +2116,36 @@ export default {
             },
           },
         );
+      }
+
+      if (url.pathname === "/contact.vcf") {
+        const hostDomain = url.hostname.toLowerCase();
+        const domainCfg = getRelayDomainConfig(hostDomain, env);
+        const cardEmail = domainCfg?.relayFrom || env.RELAY_FROM;
+        const cardDomain = domainCfg?.domain || env.RELAY_DOMAIN;
+        const vcardLines = [
+          "BEGIN:VCARD",
+          "VERSION:4.0",
+          `FN:${cardEmail}`,
+          `EMAIL;TYPE=INTERNET,PREF:${cardEmail}`,
+          `URL:https://${cardDomain}/`,
+          ...(env.PGP_PUBLIC_KEY
+            ? [`KEY;MEDIATYPE=application/pgp-keys:https://${cardDomain}/key.asc`]
+            : []),
+          ...(env.SMIME_CERT_PEM
+            ? [`KEY;MEDIATYPE=application/pkix-cert:https://${cardDomain}/smime.cer`]
+            : []),
+          "END:VCARD",
+          "",
+        ].join("\r\n");
+        return new Response(vcardLines, {
+          status: 200,
+          headers: {
+            ...publicCacheHeaders,
+            "Content-Type": "text/vcard; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${cardDomain}.vcf"`,
+          },
+        });
       }
 
       // GET / -> Zero-JS static HTML key-card page
@@ -1738,6 +2227,7 @@ export default {
     <p class="meta">User IDs: ${esc(pgpUids.join(", ") || env.RELAY_FROM)} · Expires: ${esc(pgpExp)}</p>
     <div class="actions">
       <a class="btn" href="/key.asc">Download OpenPGP Key (.asc)</a>
+      <a class="btn secondary" href="/contact.vcf">Save Contact (.vcf)</a>
       <a class="btn secondary" href="mailto:${esc(env.RELAY_FROM)}">Email ${esc(env.RELAY_FROM)}</a>
     </div>
     <p class="label">Import via GPG (WKD)</p>
@@ -1848,7 +2338,7 @@ export default {
           ok: healthy,
           status: healthy ? "ok" : "degraded",
           service: "pgp-email-router",
-          version: "v8",
+          version: "v9",
           relayDomain: env.RELAY_DOMAIN,
           inboundMode: env.INBOUND_MODE || "decrypt_to_plaintext",
           outboundTransport: "resend-smtps",
@@ -2034,6 +2524,54 @@ export default {
         }
       }
 
+      // PUT /admin/kv/policy/<email-or-@domain> -> set CorrespondentPolicy JSON
+      if (request.method === "PUT" && subPath.startsWith("policy/")) {
+        const target = subPath.slice("policy/".length).trim().toLowerCase();
+        if (!target || (!target.startsWith("@") && !parseEmailAddress(target))) {
+          return Response.json({ error: "Invalid email or @domain target" }, { status: 400 });
+        }
+        try {
+          const policy = (await request.json()) as CorrespondentPolicy;
+          await env.PGP_ROUTING_KV.put(`policy:${target}`, JSON.stringify(policy));
+          return Response.json({ ok: true, key: `policy:${target}`, policy });
+        } catch {
+          return Response.json({ error: "Invalid JSON policy body" }, { status: 400 });
+        }
+      }
+
+      // PUT /admin/kv/route/<email> -> set RecipientRouteConfig JSON (household/multi-user onboarding)
+      if (request.method === "PUT" && subPath.startsWith("route/")) {
+        const email = parseEmailAddress(subPath.slice("route/".length))?.normalized;
+        if (!email) {
+          return Response.json({ error: "Invalid route email" }, { status: 400 });
+        }
+        try {
+          const routeCfg = (await request.json()) as RecipientRouteConfig;
+          if (!routeCfg.destination) {
+            return Response.json({ error: "route.destination is required" }, { status: 400 });
+          }
+          await env.PGP_ROUTING_KV.put(`route:${email}`, JSON.stringify(routeCfg));
+          return Response.json({ ok: true, key: `route:${email}`, route: routeCfg });
+        } catch {
+          return Response.json({ error: "Invalid JSON route body" }, { status: 400 });
+        }
+      }
+
+      // PUT /admin/kv/sender/<from-email> -> map household sender to their route:<relay-email>
+      if (request.method === "PUT" && subPath.startsWith("sender/")) {
+        const senderEmail = parseEmailAddress(subPath.slice("sender/".length))?.normalized;
+        if (!senderEmail) {
+          return Response.json({ error: "Invalid sender email" }, { status: 400 });
+        }
+        const routeTarget = (await request.text()).trim().toLowerCase();
+        if (!routeTarget) {
+          return Response.json({ error: "Target route key/email is required" }, { status: 400 });
+        }
+        const cleanVal = routeTarget.startsWith("route:") ? routeTarget : `route:${routeTarget}`;
+        await env.PGP_ROUTING_KV.put(`sender:${senderEmail}`, cleanVal);
+        return Response.json({ ok: true, key: `sender:${senderEmail}`, value: cleanVal });
+      }
+
       // DELETE /admin/kv/<key> -> remove mapping or pinned key
       if (request.method === "DELETE" && subPath) {
         await env.PGP_ROUTING_KV.delete(subPath);
@@ -2041,6 +2579,89 @@ export default {
       }
 
       return Response.json({ error: "Method Not Allowed" }, { status: 405 });
+    }
+
+    // 5. Resend Async Bounce/Failure Webhook: POST /webhooks/resend (Svix HMAC-SHA256 verified)
+    if (url.pathname === "/webhooks/resend" && request.method === "POST") {
+      if (!env.RESEND_WEBHOOK_SECRET) {
+        return Response.json(
+          { error: "Resend webhook is disabled (RESEND_WEBHOOK_SECRET not set)" },
+          { status: 503 },
+        );
+      }
+      const rawBody = await request.text();
+      const sigCheck = await verifySvixSignature(
+        rawBody,
+        request.headers,
+        env.RESEND_WEBHOOK_SECRET,
+      );
+      if (!sigCheck.valid) {
+        return Response.json({ error: sigCheck.reason || "Invalid signature" }, { status: 400 });
+      }
+
+      // 48h dedup via svix-id
+      if (sigCheck.svixId && env.PGP_ROUTING_KV) {
+        const whKey = `wh:${sigCheck.svixId}`;
+        const seen = await env.PGP_ROUTING_KV.get(whKey).catch(() => null);
+        if (seen) {
+          return Response.json({ ok: true, duplicate: true });
+        }
+        await env.PGP_ROUTING_KV
+          .put(whKey, "1", { expirationTtl: 172800 })
+          .catch(() => {});
+      }
+
+      let payload: {
+        type?: string;
+        data?: {
+          to?: string[];
+          subject?: string;
+          email_id?: string;
+          bounce?: { type?: string; subType?: string; message?: string };
+        };
+      };
+      try {
+        payload = JSON.parse(rawBody) as typeof payload;
+      } catch {
+        return Response.json({ error: "Invalid JSON payload" }, { status: 400 });
+      }
+
+      const eventType = payload.type || "";
+      const alertEvents = new Set([
+        "email.bounced",
+        "email.failed",
+        "email.suppressed",
+        "email.complained",
+      ]);
+      if (alertEvents.has(eventType)) {
+        const recipients = (payload.data?.to ?? []).join(", ") || "unknown";
+        const subj = payload.data?.subject || "(unknown subject)";
+        const diag =
+          payload.data?.bounce?.message ||
+          payload.data?.bounce?.subType ||
+          eventType;
+        _ctx.waitUntil(
+          (async () => {
+            await recordMetadataDlq(env.PGP_ROUTING_KV, {
+              direction: "outbound",
+              protocol: "resend_webhook",
+              errorCode: eventType,
+              messageId: payload.data?.email_id,
+            });
+            await sendOwnerFailureDsn({
+              env,
+              reason: `Async Resend ${eventType}: ${diag}`,
+              targetTo: recipients,
+              originalSubject: subj,
+              originalMessageId: payload.data?.email_id,
+              remediationHint:
+                "Check recipient address or Resend Suppression List to protect account deliverability.",
+            });
+          })(),
+        );
+      }
+
+      return Response.json({ ok: true, eventType });
     }
 
     return new Response("Not Found", { status: 404 });
@@ -2052,5 +2673,13 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     await handleEmailEvent(message, env, ctx);
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    ctx.waitUntil(runScheduledExpiryCheck(env));
   },
 } satisfies ExportedHandler<Env>;
