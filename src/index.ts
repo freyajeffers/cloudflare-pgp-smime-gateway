@@ -27,15 +27,21 @@ import {
 } from "./pgp.js";
 import {
   sendRawEmailViaResendSmtp,
+  SmtpError,
   type SmtpSendParams,
 } from "./resend.js";
 import {
   buildSmimeEnvelopedEmailBytes,
   buildSmimeMultipartSignedEntityBytes,
+  certToDer,
   decryptAndVerifyInboundSmime,
   detectSmimeKind,
   discoverSmimeCertificate,
   encryptSmimeEnveloped,
+  extractCertificateEmails,
+  getCachedSmimeIdentity,
+  getCertificateThumbprintSha256,
+  isCertificateCurrentlyValid,
   parsePemCertificates,
   parsePkcs8PrivateKeyPem,
   signSmimeDetached,
@@ -54,17 +60,138 @@ import type {
   OutboundSendRequest,
   RecipientRouteConfig,
   ReplyTokenRecord,
+  TofuRecord,
 } from "./types.js";
 import {
+  buildOutboundAutocryptHeader,
   cacheAutocryptKeyFromHeaders,
   discoverPublicKeyViaWkd,
+  getCachedPublicKeyInfo,
   handleWkdServerRequest,
   parseDiscoveryOrder,
   parseEmailAddress,
 } from "./wkd.js";
 
 const DEFAULT_MAX_RAW_BYTES = 18 * 1024 * 1024;
+const DEFAULT_MAX_OUTBOUND_WIRE_BYTES = 25 * 1024 * 1024;
+const DEFAULT_MAX_INBOUND_RELAY_BYTES = 19 * 1024 * 1024;
 const RELAY_LOOP_HEADER = "X-PGP-Relay";
+const DSN_LOOP_HEADER = "X-PGP-Gateway-DSN";
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)),
+  );
+  let out = "";
+  for (let i = 0; i < digest.length; i++) {
+    out += digest[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function recordMetadataDlq(
+  kv: KVNamespace | undefined,
+  meta: {
+    direction: "inbound" | "outbound";
+    protocol: string;
+    errorCode: string;
+    messageId?: string | null;
+  },
+): Promise<void> {
+  if (!kv) return;
+  const hash = (await sha256Hex(meta.messageId || crypto.randomUUID())).slice(0, 12);
+  const ts = Date.now();
+  await kv
+    .put(
+      `__ops:dlq:${ts}:${hash}`,
+      JSON.stringify({
+        ts: new Date(ts).toISOString(),
+        direction: meta.direction,
+        protocol: meta.protocol,
+        errorCode: meta.errorCode,
+        msgIdHash: hash,
+      }),
+      { expirationTtl: 1209600 }, // 14 days, metadata-only (zero message bodies)
+    )
+    .catch(() => {});
+}
+
+async function sendOwnerFailureDsn(params: {
+  env: Env;
+  deps?: RuntimeDeps;
+  reason: string;
+  targetTo: string;
+  originalSubject: string;
+  originalMessageId?: string | null;
+  payloadBytes?: number;
+  remediationHint?: string;
+  incomingHeaders?: Headers;
+}): Promise<void> {
+  const { env, deps } = params;
+  if ((env.SEND_OWNER_DSN_ON_FAILURE ?? "true") === "false") return;
+  if (!env.DEFAULT_DESTINATION || !env.RESEND_API_KEY) return;
+
+  // Loop guards: never send a DSN in response to another auto-submitted message or DSN
+  if (params.incomingHeaders) {
+    const autoSub = (params.incomingHeaders.get("auto-submitted") || "").toLowerCase();
+    if (autoSub && autoSub !== "no") return;
+    if (params.incomingHeaders.get(DSN_LOOP_HEADER)) return;
+  }
+
+  // Deduplicate for 24h so retries don't spam the owner inbox
+  const dedupKey = `dsn:${(await sha256Hex(`${params.originalMessageId || ""}:${params.reason}:${params.targetTo}`)).slice(0, 20)}`;
+  if (env.PGP_ROUTING_KV) {
+    try {
+      const seen = await env.PGP_ROUTING_KV.get(dedupKey);
+      if (seen) return;
+      await env.PGP_ROUTING_KV.put(dedupKey, "1", { expirationTtl: 86400 });
+    } catch {
+      // Proceed on KV error
+    }
+  }
+
+  const bodyLines = [
+    "Outbound encrypted email delivery failed (metadata-only report; message body omitted).",
+    "",
+    `Reason: ${params.reason}`,
+    `Recipient: ${params.targetTo}`,
+    `Subject: ${params.originalSubject}`,
+    ...(params.originalMessageId ? [`Message-ID: ${params.originalMessageId}`] : []),
+    ...(params.payloadBytes ? [`Payload Size: ${params.payloadBytes} bytes`] : []),
+    ...(params.remediationHint ? ["", `Next step: ${params.remediationHint}`] : []),
+  ].join("\r\n");
+
+  const dsnFrom = `mailer-daemon@${env.RELAY_DOMAIN}`;
+  const rawDsn = wrapEntityWithRfc5322Headers({
+    fromHeader: `PGP Gateway <${dsnFrom}>`,
+    toHeader: env.DEFAULT_DESTINATION,
+    subjectHeader: `[PGP-GW FAIL] ${params.reason.slice(0, 60)} — ${params.originalSubject.slice(0, 60)}`,
+    dateHeader: new Date().toUTCString(),
+    messageIdHeader: generateMessageId(env.RELAY_DOMAIN),
+    inReplyTo: params.originalMessageId || undefined,
+    extraHeaders: {
+      [RELAY_LOOP_HEADER]: "1",
+      [DSN_LOOP_HEADER]: "true",
+      "Auto-Submitted": "auto-replied",
+    },
+    mimeEntityBytes: new TextEncoder().encode(
+      `Content-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${bodyLines}\r\n`,
+    ),
+  });
+
+  await dispatchViaResend(
+    {
+      mailFrom: dsnFrom,
+      rcptTo: env.DEFAULT_DESTINATION,
+      rawMimeBytes: rawDsn,
+      idempotencyKey: dedupKey,
+    },
+    env,
+    deps,
+  ).catch(() => {
+    // Best-effort owner notification
+  });
+}
 
 export interface RuntimeDeps {
   fetchImpl?: typeof fetch;
@@ -107,10 +234,27 @@ function timingSafeEqualString(a: string, b: string): boolean {
  * passed DMARC (or both SPF and DKIM) before allowing email-triggered outbound relay.
  */
 export function hasPassingOutboundAuth(headers: Headers): boolean {
-  const authResults = (headers.get("authentication-results") || "").toLowerCase();
-  if (!authResults) return false;
-  if (/\bdmarc=pass\b/.test(authResults)) return true;
-  if (/\bspf=pass\b/.test(authResults) && /\bdkim=pass\b/.test(authResults)) {
+  const raw = headers.get("authentication-results") || "";
+  if (!raw.trim()) return false;
+  // Split folded/comma-joined multiple Authentication-Results headers; prefer Cloudflare's own entry
+  // so an attacker-injected upstream header cannot spoof dmarc=pass.
+  const entries = raw
+    .split(/,(?=\s*[a-z0-9.-]+\s*;)/i)
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  const cfEntries = entries.filter(
+    (e) =>
+      e.startsWith("mx.cloudflare.net") ||
+      e.includes(".cloudflare.net;") ||
+      e.includes("cloudflare.com;"),
+  );
+  // Check Cloudflare's authoritative entry if present; otherwise evaluate only the topmost (first) entry
+  const authoritative = cfEntries.length > 0 ? cfEntries[0] : entries[0];
+  if (!authoritative) return false;
+  if (/\bdmarc=fail\b/.test(authoritative)) return false;
+  if (/\bdmarc=pass\b/.test(authoritative)) return true;
+  if (/\bspf=pass\b/.test(authoritative) && /\bdkim=pass\b/.test(authoritative)) {
     return true;
   }
   return false;
@@ -425,11 +569,34 @@ async function processSingleRecipientOutbound(
     req.requireEncryption ?? env.OUTBOUND_REQUIRE_ENCRYPTION === "true";
   const protectSubject = req.protectSubject ?? env.PROTECT_SUBJECT === "true";
 
-  // 0. S/MIME Outbound Path (when protocol is "smime", OR "auto" finds an S/MIME cert via override/KV/DANE SMIMEA)
+  const negCacheTtl = Number(env.NEGATIVE_CACHE_TTL_SECONDS) || 900;
+  const maxOutboundWireBytes =
+    Number(env.MAX_OUTBOUND_WIRE_BYTES) || DEFAULT_MAX_OUTBOUND_WIRE_BYTES;
+
+  // 0. Parallel S/MIME + OpenPGP discovery under "auto" mode to cut tail latency
   const trySmime =
     protocolPref === "smime" ||
     Boolean(req.recipientSmimeCertPem) ||
     (protocolPref === "auto" && hasSmimeIdentity);
+
+  const shouldParallelPgp =
+    protocolPref === "auto" &&
+    trySmime &&
+    shouldEncrypt &&
+    !req.recipientSmimeCertPem &&
+    !req.recipientPublicKeyArmored;
+
+  const parallelPgpPromise = shouldParallelPgp
+    ? discoverPublicKeyViaWkd(toAddress, {
+        kv: env.PGP_ROUTING_KV,
+        cacheTtlSeconds: Number(env.WKD_CACHE_TTL_SECONDS) || 3600,
+        negativeCacheTtlSeconds: negCacheTtl,
+        checkUsability: true,
+        fetchImpl: deps?.fetchImpl,
+        discoveryOrder: parseDiscoveryOrder(env.KEY_DISCOVERY_ORDER),
+        daneRequireDnssec: (env.DANE_REQUIRE_DNSSEC ?? "true") !== "false",
+      })
+    : undefined;
 
   if (trySmime) {
     let recipientSmimeCert = req.recipientSmimeCertPem
@@ -444,6 +611,7 @@ async function processSingleRecipientOutbound(
         kv: env.PGP_ROUTING_KV,
         fetchImpl: deps?.fetchImpl,
         daneRequireDnssec: (env.DANE_REQUIRE_DNSSEC ?? "true") !== "false",
+        negativeCacheTtlSeconds: Math.max(negCacheTtl, 1800),
       });
       if (smimeLookup.status === "found" && smimeLookup.certificate) {
         recipientSmimeCert = smimeLookup.certificate;
@@ -477,14 +645,13 @@ async function processSingleRecipientOutbound(
         const messageId = req.messageId;
         const dateHeader = new Date().toUTCString();
         const outboundReplyTo = req.replyTo || fromAddress;
-        const smimeCerts = env.SMIME_CERT_PEM
-          ? parsePemCertificates(env.SMIME_CERT_PEM)
-          : [];
+        const cachedSmime = env.SMIME_CERT_PEM
+          ? getCachedSmimeIdentity(env.SMIME_CERT_PEM, env.SMIME_PRIVATE_KEY_PEM)
+          : { certs: [], pkcs8: undefined };
+        const smimeCerts = cachedSmime.certs;
         const signerCert = smimeCerts[0];
         const chainCerts = smimeCerts.slice(1);
-        const signerPkcs8 = env.SMIME_PRIVATE_KEY_PEM
-          ? parsePkcs8PrivateKeyPem(env.SMIME_PRIVATE_KEY_PEM)
-          : undefined;
+        const signerPkcs8 = cachedSmime.pkcs8;
 
         let payloadToSend = innerEntityBytes;
         let didSign = false;
@@ -575,11 +742,20 @@ async function processSingleRecipientOutbound(
           });
         }
 
+        if (finalRawBytes.byteLength > maxOutboundWireBytes) {
+          throw new Error(
+            `Outbound S/MIME payload (${finalRawBytes.byteLength} bytes) exceeds limit (${maxOutboundWireBytes} bytes)`,
+          );
+        }
+        const smimeIdemKey = (
+          await sha256Hex(`outbound:smime:${toAddress}:${messageId}`)
+        ).slice(0, 32);
         await dispatchViaResend(
           {
             mailFrom: fromAddress,
             rcptTo: toAddress,
             rawMimeBytes: finalRawBytes,
+            idempotencyKey: smimeIdemKey,
           },
           env,
           deps,
@@ -608,13 +784,18 @@ async function processSingleRecipientOutbound(
       });
       wkdStatus = "override";
     } else {
-      const wkdResult = await discoverPublicKeyViaWkd(toAddress, {
-        kv: env.PGP_ROUTING_KV,
-        cacheTtlSeconds: Number(env.WKD_CACHE_TTL_SECONDS) || 3600,
-        fetchImpl: deps?.fetchImpl,
-        discoveryOrder: parseDiscoveryOrder(env.KEY_DISCOVERY_ORDER),
-        daneRequireDnssec: (env.DANE_REQUIRE_DNSSEC ?? "true") !== "false",
-      });
+      const wkdResult =
+        parallelPgpPromise !== undefined
+          ? await parallelPgpPromise
+          : await discoverPublicKeyViaWkd(toAddress, {
+              kv: env.PGP_ROUTING_KV,
+              cacheTtlSeconds: Number(env.WKD_CACHE_TTL_SECONDS) || 3600,
+              negativeCacheTtlSeconds: negCacheTtl,
+              checkUsability: true,
+              fetchImpl: deps?.fetchImpl,
+              discoveryOrder: parseDiscoveryOrder(env.KEY_DISCOVERY_ORDER),
+              daneRequireDnssec: (env.DANE_REQUIRE_DNSSEC ?? "true") !== "false",
+            });
       wkdStatus = wkdResult.status;
       wkdMethod = wkdResult.method;
       if (wkdResult.status === "found" && wkdResult.publicKeyBytes) {
@@ -672,6 +853,19 @@ async function processSingleRecipientOutbound(
   };
   if (wkdMethod) {
     baseExtraHeaders["X-PGP-WKD-Method"] = wkdMethod;
+  }
+  if (
+    (env.EMIT_AUTOCRYPT_HEADER ?? "true") !== "false" &&
+    env.PGP_PUBLIC_KEY
+  ) {
+    const autocryptVal = await buildOutboundAutocryptHeader(
+      fromAddress,
+      env.PGP_PUBLIC_KEY,
+      "mutual",
+    );
+    if (autocryptVal) {
+      baseExtraHeaders["Autocrypt"] = autocryptVal;
+    }
   }
 
   // Ensure external recipient's Reply goes back to your PGP gateway address
@@ -797,11 +991,20 @@ async function processSingleRecipientOutbound(
     });
   }
 
+  if (finalRawBytes.byteLength > maxOutboundWireBytes) {
+    throw new Error(
+      `Outbound OpenPGP payload (${finalRawBytes.byteLength} bytes) exceeds limit (${maxOutboundWireBytes} bytes)`,
+    );
+  }
+  const pgpIdemKey = (
+    await sha256Hex(`outbound:pgp:${toAddress}:${messageId}`)
+  ).slice(0, 32);
   await dispatchViaResend(
     {
       mailFrom: fromAddress,
       rcptTo: toAddress,
       rawMimeBytes: finalRawBytes,
+      idempotencyKey: pgpIdemKey,
     },
     env,
     deps,
@@ -853,6 +1056,23 @@ export async function handleEmailEvent(
       return;
     }
 
+    // replay deduplication (24h KV window keyed by Message-ID)
+    const triggerMessageId = message.headers.get("message-id")?.trim();
+    const replayKey = triggerMessageId
+      ? `outbound-seen:${(await sha256Hex(triggerMessageId)).slice(0, 24)}`
+      : null;
+    if (replayKey && env.PGP_ROUTING_KV) {
+      try {
+        const alreadySent = await env.PGP_ROUTING_KV.get(replayKey);
+        if (alreadySent) {
+          message.setReject("Duplicate outbound relay trigger (already processed)");
+          return;
+        }
+      } catch {
+        // Ignore transient KV error
+      }
+    }
+
     const originalSubject = message.headers.get("subject") || "(no subject)";
     const protectSubject = env.PROTECT_SUBJECT === "true";
     const protectedInnerHeaders = protectSubject
@@ -901,11 +1121,38 @@ export async function handleEmailEvent(
         env,
         deps,
       );
+      // Mark replay key ONLY after successful 250 OK delivery
+      if (replayKey && env.PGP_ROUTING_KV) {
+        await env.PGP_ROUTING_KV.put(replayKey, "1", { expirationTtl: 86400 }).catch(() => {});
+      }
     } catch (err) {
-      if (err instanceof OutboundKeyNotFoundError) {
-        message.setReject(err.message);
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isPermanentSmtp = err instanceof SmtpError && !err.retryable;
+      const isKeyMissing = err instanceof OutboundKeyNotFoundError;
+      if (isKeyMissing || isPermanentSmtp) {
+        await recordMetadataDlq(env.PGP_ROUTING_KV, {
+          direction: "outbound",
+          protocol: outboundTrigger.protocolOverride ?? "auto",
+          errorCode: isKeyMissing ? "key_not_found" : `smtp_${(err as SmtpError).code}`,
+          messageId: triggerMessageId,
+        });
+        await sendOwnerFailureDsn({
+          env,
+          deps,
+          reason: errMsg,
+          targetTo: outboundTrigger.targetToList.join(", "),
+          originalSubject,
+          originalMessageId: triggerMessageId,
+          payloadBytes: message.rawSize,
+          remediationHint: isKeyMissing
+            ? "Pin the recipient's key via /admin/kv or disable OUTBOUND_REQUIRE_ENCRYPTION."
+            : "Verify recipient address and Resend domain status.",
+          incomingHeaders: message.headers,
+        });
+        message.setReject(errMsg);
         return;
       }
+      // Rethrow transient 4xx / socket errors so Cloudflare Email Routing issues 4xx retry
       throw err;
     }
     return;
@@ -1172,6 +1419,39 @@ export async function handleEmailEvent(
     ? inboundResult.plaintextEntityBytes!
     : buildInnerMimeEntityBytes(headerBytes, bodyBytes);
 
+  // TOFU fingerprint-drift tracking on verified inbound signatures
+  if (
+    env.PGP_ROUTING_KV &&
+    inboundResult.verification.status === "valid" &&
+    inboundResult.verification.fingerprint
+  ) {
+    const tofuKey = `tofu:${senderForWkd.toLowerCase()}`;
+    const currentFp = inboundResult.verification.fingerprint.toUpperCase();
+    const nowIso = new Date().toISOString();
+    try {
+      const prev = await env.PGP_ROUTING_KV.get<TofuRecord>(tofuKey, "json");
+      if (prev && prev.fingerprint.toUpperCase() !== currentFp) {
+        inboundResult.verification.tofuDrift = {
+          previousFingerprint: prev.fingerprint,
+          previousSeenAt: prev.lastSeenAt || prev.firstSeenAt,
+          previousSource: prev.source,
+        };
+      }
+      await env.PGP_ROUTING_KV.put(
+        tofuKey,
+        JSON.stringify({
+          protocol: inboundResult.protocol ?? "pgp",
+          fingerprint: currentFp,
+          firstSeenAt: prev?.firstSeenAt ?? nowIso,
+          lastSeenAt: nowIso,
+          source: inboundResult.verification.wkdMethod,
+        } satisfies TofuRecord),
+      );
+    } catch {
+      // Non-fatal TOFU read/write error
+    }
+  }
+
   // Inject visible inline PGP/WKD verification banner into text/plain & text/html parts
   // (raw binary/8bit attachments are never mutated)
   if (route.injectBanner) {
@@ -1201,19 +1481,56 @@ export async function handleEmailEvent(
   }
 
   let plaintextEmailBytes: Uint8Array;
-  if (route.inboundMode === "reencrypt_smime" && env.SMIME_CERT_PEM) {
-    const userSmimeCert = parsePemCertificates(env.SMIME_CERT_PEM)[0];
+  if (route.inboundMode === "reencrypt_smime") {
+    // security fix: fail closed when reencrypt_smime is configured without a valid, unexpired SMIME_CERT_PEM
+    if (!env.SMIME_CERT_PEM) {
+      message.setReject(
+        "reencrypt_smime mode requires SMIME_CERT_PEM (refusing silent plaintext fallback)",
+      );
+      return;
+    }
+    const userSmimeCert = getCachedSmimeIdentity(env.SMIME_CERT_PEM).certs[0];
+    if (!userSmimeCert || !isCertificateCurrentlyValid(userSmimeCert)) {
+      message.setReject(
+        "reencrypt_smime SMIME_CERT_PEM is invalid or expired (refusing silent plaintext fallback)",
+      );
+      return;
+    }
+
+    // Preserve Protected Subject confidentiality: if the sender hid their subject, keep outer Subject redacted
+    // and embed the restored Subject inside the encrypted S/MIME payload.
+    const subjectWasProtected =
+      Boolean(inboundResult.restoredSubject) &&
+      inboundResult.restoredSubject !== originalSubject;
+    const innerForSmime = subjectWasProtected
+      ? new TextEncoder().encode(
+          `Subject: ${sanitizeHeaderValue(inboundResult.restoredSubject!)}\r\n`,
+        )
+      : null;
+    const smimePayloadBytes = innerForSmime
+      ? (() => {
+          const merged = new Uint8Array(
+            innerForSmime.byteLength + plaintextEntityBytes.byteLength,
+          );
+          merged.set(innerForSmime, 0);
+          merged.set(plaintextEntityBytes, innerForSmime.byteLength);
+          return merged;
+        })()
+      : plaintextEntityBytes;
+
     const reencryptedDer = await encryptSmimeEnveloped({
-      payloadBytes: plaintextEntityBytes,
+      payloadBytes: smimePayloadBytes,
       recipientCert: userSmimeCert,
-      cipher: "AES-CBC",
+      cipher: env.SMIME_REENCRYPT_CIPHER === "AES-GCM" ? "AES-GCM" : "AES-CBC",
     });
     extraHeaders["X-PGP-Relay-Action"] = `${inboundResult.mode}_reencrypted_smime`;
     plaintextEmailBytes = buildSmimeEnvelopedEmailBytes({
       fromHeader: rewrittenFromHeader,
       toHeader: route.destination,
       replyToHeader: rewrittenReplyToHeader,
-      subjectHeader: inboundResult.restoredSubject || originalSubject,
+      subjectHeader: subjectWasProtected
+        ? originalSubject
+        : inboundResult.restoredSubject || originalSubject,
       dateHeader: message.headers.get("date") || new Date().toUTCString(),
       messageIdHeader: generateMessageId(env.RELAY_DOMAIN),
       inReplyTo: inboundThread.inReplyTo,
@@ -1236,11 +1553,27 @@ export async function handleEmailEvent(
     });
   }
 
+  const maxInboundRelayBytes =
+    Number(env.MAX_INBOUND_RELAY_BYTES) || DEFAULT_MAX_INBOUND_RELAY_BYTES;
+  if (plaintextEmailBytes.byteLength > maxInboundRelayBytes) {
+    message.setReject(
+      `Inbound relayed email (${plaintextEmailBytes.byteLength} bytes) exceeds destination mailbox limit (${maxInboundRelayBytes} bytes)`,
+    );
+    return;
+  }
+
+  const inboundIdemKey = (
+    await sha256Hex(
+      `inbound:${route.destination}:${inboundThread.originalMessageId || message.from}:${message.rawSize}`,
+    )
+  ).slice(0, 32);
+
   await dispatchViaResend(
     {
       mailFrom: envelopeFromForResend,
       rcptTo: route.destination,
       rawMimeBytes: plaintextEmailBytes,
+      idempotencyKey: inboundIdemKey,
     },
     env,
     deps,
@@ -1263,17 +1596,278 @@ export default {
       return handleWkdServerRequest(request, env);
     }
 
-    // 2. Health check
-    if (url.pathname === "/health" && request.method === "GET") {
-      return Response.json({
-        ok: true,
-        service: "pgp-email-router",
-        relayDomain: env.RELAY_DOMAIN,
-        inboundMode: env.INBOUND_MODE || "decrypt_to_plaintext",
-        outboundTransport: "resend-smtps",
-        injectBanner: (env.INJECT_VERIFICATION_BANNER ?? "true") !== "false",
-        rewriteReplyAddress: (env.REWRITE_REPLY_ADDRESS ?? "true") !== "false",
+    // 1b. Static Key-Card Landing Page & Direct Key Downloads (GET /, /key.asc, /smime.cer, /smime.pem)
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      (url.pathname === "/" ||
+        url.pathname === "/key.asc" ||
+        url.pathname === "/smime.cer" ||
+        url.pathname === "/smime.pem")
+    ) {
+      const publicCacheHeaders = {
+        "Cache-Control": "public, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      };
+
+      if (url.pathname === "/key.asc") {
+        if (!env.PGP_PUBLIC_KEY) {
+          return new Response("PGP public key not configured", { status: 404 });
+        }
+        return new Response(env.PGP_PUBLIC_KEY, {
+          status: 200,
+          headers: {
+            ...publicCacheHeaders,
+            "Content-Type": "application/pgp-keys; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${env.RELAY_DOMAIN}-pgp.asc"`,
+          },
+        });
+      }
+
+      if (url.pathname === "/smime.pem") {
+        if (!env.SMIME_CERT_PEM) {
+          return new Response("S/MIME certificate not configured", { status: 404 });
+        }
+        return new Response(env.SMIME_CERT_PEM, {
+          status: 200,
+          headers: {
+            ...publicCacheHeaders,
+            "Content-Type": "application/x-pem-file; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${env.RELAY_DOMAIN}-smime.pem"`,
+          },
+        });
+      }
+
+      if (url.pathname === "/smime.cer") {
+        if (!env.SMIME_CERT_PEM) {
+          return new Response("S/MIME certificate not configured", { status: 404 });
+        }
+        const leafCert = getCachedSmimeIdentity(env.SMIME_CERT_PEM).certs[0];
+        if (!leafCert) {
+          return new Response("Invalid S/MIME certificate", { status: 500 });
+        }
+        const der = certToDer(leafCert);
+        return new Response(
+          der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength) as ArrayBuffer,
+          {
+            status: 200,
+            headers: {
+              ...publicCacheHeaders,
+              "Content-Type": "application/pkix-cert",
+              "Content-Disposition": `attachment; filename="${env.RELAY_DOMAIN}-smime.cer"`,
+            },
+          },
+        );
+      }
+
+      // GET / -> Zero-JS static HTML key-card page
+      let pgpFp = "Not configured";
+      let pgpUids: string[] = [];
+      let pgpExp = "No expiry";
+      if (env.PGP_PUBLIC_KEY) {
+        try {
+          const info = await getCachedPublicKeyInfo(env.PGP_PUBLIC_KEY);
+          pgpFp = info.fingerprint.replace(/(.{4})/g, "$1 ").trim();
+          pgpUids = info.userIds;
+          pgpExp = info.expirationDate
+            ? info.expirationDate.toISOString().slice(0, 10)
+            : "No expiry";
+        } catch {
+          pgpFp = "Parse error";
+        }
+      }
+
+      let smimeSection = "";
+      if (env.SMIME_CERT_PEM) {
+        try {
+          const leaf = getCachedSmimeIdentity(env.SMIME_CERT_PEM).certs[0];
+          if (leaf) {
+            const thumb = (await getCertificateThumbprintSha256(leaf))
+              .replace(/(.{4})/g, "$1 ")
+              .trim();
+            const emails = extractCertificateEmails(leaf);
+            const validTo = leaf.notAfter?.value?.toISOString().slice(0, 10) ?? "Unknown";
+            smimeSection = `
+    <section class="card">
+      <h2>S/MIME X.509 Certificate</h2>
+      <p class="label">SHA-256 Thumbprint</p>
+      <code>${thumb}</code>
+      <p class="meta">Addresses: ${emails.join(", ") || env.RELAY_FROM} · Valid until: ${validTo}</p>
+      <div class="actions">
+        <a class="btn" href="/smime.cer">Download .cer (Apple Mail / Outlook)</a>
+        <a class="btn secondary" href="/smime.pem">Download .pem</a>
+      </div>
+    </section>`;
+          }
+        } catch {
+          // Omit S/MIME section on parse error
+        }
+      }
+
+      const esc = (s: string) =>
+        s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="color-scheme" content="light dark"/>
+<title>Encrypted Email Keys — ${esc(env.RELAY_FROM)}</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 680px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.55; }
+  h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  h2 { font-size: 1.05rem; margin: 0 0 0.5rem 0; }
+  .sub { opacity: 0.78; margin-top: 0; }
+  .card { border: 1px solid rgba(128,128,128,0.3); border-radius: 10px; padding: 1.1rem 1.25rem; margin: 1.1rem 0; background: rgba(128,128,128,0.06); }
+  .label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; margin: 0.5rem 0 0.2rem; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86rem; word-break: break-all; }
+  pre { padding: 0.75rem; border-radius: 6px; background: rgba(128,128,128,0.12); overflow-x: auto; }
+  .meta { font-size: 0.88rem; opacity: 0.82; }
+  .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.85rem; }
+  .btn { display: inline-block; padding: 0.48rem 0.85rem; border-radius: 6px; text-decoration: none; font-weight: 600; font-size: 0.88rem; background: #15803d; color: #ffffff; }
+  .btn.secondary { background: rgba(128,128,128,0.2); color: inherit; }
+</style>
+</head>
+<body>
+  <h1>${esc(env.RELAY_FROM)}</h1>
+  <p class="sub">Encrypted Email Key Card · OpenPGP (WKD / DANE) &amp; S/MIME</p>
+  <section class="card">
+    <h2>OpenPGP Public Key</h2>
+    <p class="label">Fingerprint</p>
+    <code>${esc(pgpFp)}</code>
+    <p class="meta">User IDs: ${esc(pgpUids.join(", ") || env.RELAY_FROM)} · Expires: ${esc(pgpExp)}</p>
+    <div class="actions">
+      <a class="btn" href="/key.asc">Download OpenPGP Key (.asc)</a>
+      <a class="btn secondary" href="mailto:${esc(env.RELAY_FROM)}">Email ${esc(env.RELAY_FROM)}</a>
+    </div>
+    <p class="label">Import via GPG (WKD)</p>
+    <pre>gpg --locate-external-keys ${esc(env.RELAY_FROM)}</pre>
+  </section>${smimeSection}
+</body>
+</html>`;
+      return new Response(html, {
+        status: 200,
+        headers: {
+          ...publicCacheHeaders,
+          "Content-Type": "text/html; charset=utf-8",
+        },
       });
+    }
+
+    // 2. Dual-Mode /health Self-Diagnostics
+    //    - Unauthenticated: minimal status only (zero metadata leak)
+    //    - Bearer OUTBOUND_API_TOKEN: full secret presence, KV check, key/cert expiry, and recent DLQ count
+    if (url.pathname === "/health" && request.method === "GET") {
+      const authHeader = request.headers.get("authorization") || "";
+      const isAuthed = Boolean(
+        env.OUTBOUND_API_TOKEN &&
+          timingSafeEqualString(authHeader, `Bearer ${env.OUTBOUND_API_TOKEN}`),
+      );
+
+      let pgpOk = false;
+      let pgpDiag: Record<string, unknown> = { configured: false };
+      if (env.PGP_PUBLIC_KEY) {
+        try {
+          const info = await getCachedPublicKeyInfo(env.PGP_PUBLIC_KEY);
+          const daysRemaining = info.expirationDate
+            ? Math.floor((info.expirationDate.getTime() - Date.now()) / 86400000)
+            : null;
+          pgpOk = !info.revoked && (daysRemaining === null || daysRemaining > 0);
+          pgpDiag = {
+            configured: true,
+            fingerprint: info.fingerprint,
+            userIds: info.userIds,
+            expiresAt: info.expirationDate?.toISOString() ?? null,
+            daysRemaining,
+            revoked: info.revoked,
+          };
+        } catch {
+          pgpDiag = { configured: true, error: "parse_failed" };
+        }
+      }
+
+      let smimeDiag: Record<string, unknown> = { configured: false };
+      let smimeOk = true;
+      if (env.SMIME_CERT_PEM) {
+        try {
+          const leaf = getCachedSmimeIdentity(env.SMIME_CERT_PEM).certs[0];
+          if (leaf) {
+            const valid = isCertificateCurrentlyValid(leaf);
+            const notAfter = leaf.notAfter?.value ?? null;
+            const daysRemaining = notAfter
+              ? Math.floor((notAfter.getTime() - Date.now()) / 86400000)
+              : null;
+            smimeOk = valid;
+            smimeDiag = {
+              configured: true,
+              valid,
+              thumbprintSha256: await getCertificateThumbprintSha256(leaf),
+              notAfter: notAfter?.toISOString() ?? null,
+              daysRemaining,
+            };
+          } else {
+            smimeOk = false;
+            smimeDiag = { configured: true, error: "empty_pem" };
+          }
+        } catch {
+          smimeOk = false;
+          smimeDiag = { configured: true, error: "parse_failed" };
+        }
+      }
+
+      const healthy = Boolean(
+        env.RESEND_API_KEY && env.PGP_PRIVATE_KEY && pgpOk && smimeOk,
+      );
+
+      if (!isAuthed) {
+        return Response.json(
+          {
+            ok: healthy,
+            status: healthy ? "ok" : "degraded",
+            service: "pgp-email-router",
+            relayDomain: env.RELAY_DOMAIN,
+          },
+          { status: healthy ? 200 : 503 },
+        );
+      }
+
+      let kvReadable = false;
+      let recentDlqCount = 0;
+      if (env.PGP_ROUTING_KV) {
+        try {
+          const dlq = await env.PGP_ROUTING_KV.list({ prefix: "__ops:dlq:", limit: 50 });
+          kvReadable = true;
+          recentDlqCount = dlq.keys.length;
+        } catch {
+          kvReadable = false;
+        }
+      }
+
+      return Response.json(
+        {
+          ok: healthy,
+          status: healthy ? "ok" : "degraded",
+          service: "pgp-email-router",
+          version: "v8",
+          relayDomain: env.RELAY_DOMAIN,
+          inboundMode: env.INBOUND_MODE || "decrypt_to_plaintext",
+          outboundTransport: "resend-smtps",
+          secrets: {
+            RESEND_API_KEY: Boolean(env.RESEND_API_KEY),
+            PGP_PUBLIC_KEY: Boolean(env.PGP_PUBLIC_KEY),
+            PGP_PRIVATE_KEY: Boolean(env.PGP_PRIVATE_KEY),
+            SMIME_CERT_PEM: Boolean(env.SMIME_CERT_PEM),
+            SMIME_PRIVATE_KEY_PEM: Boolean(env.SMIME_PRIVATE_KEY_PEM),
+            OUTBOUND_API_TOKEN: Boolean(env.OUTBOUND_API_TOKEN),
+          },
+          kvBound: Boolean(env.PGP_ROUTING_KV),
+          kvReadable,
+          recentDlqCount,
+          pgp: pgpDiag,
+          smime: smimeDiag,
+        },
+        { status: healthy ? 200 : 503 },
+      );
     }
 
     // 3. Optional Authenticated Outbound PGP HTTP API: POST /send
@@ -1401,6 +1995,7 @@ export default {
             `key:${email}`,
             binary.buffer.slice(binary.byteOffset, binary.byteOffset + binary.byteLength) as ArrayBuffer,
           );
+          await env.PGP_ROUTING_KV.delete(`wkd-miss:${email}`).catch(() => {});
           return Response.json({
             ok: true,
             key: `key:${email}`,
@@ -1425,6 +2020,7 @@ export default {
           const certs = parsePemCertificates(pem);
           if (certs.length === 0) throw new Error("No PEM certificate block found");
           await env.PGP_ROUTING_KV.put(`smime-cert:${email}`, pem);
+          await env.PGP_ROUTING_KV.delete(`smime-miss:${email}`).catch(() => {});
           return Response.json({
             ok: true,
             key: `smime-cert:${email}`,
