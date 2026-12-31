@@ -16,8 +16,17 @@ EMAIL="${1:-me@pgp.example.com}"
 PGP_FPR="${2:-}"
 SMIME_CERT_PEM="${3:-}"
 
+if [[ "$EMAIL" != *@* ]]; then
+  echo "Error: invalid email address '${EMAIL}' (expected local@domain)" >&2
+  exit 1
+fi
+
 LOCAL_PART="$(echo "${EMAIL%@*}" | tr '[:upper:]' '[:lower:]')"
 DOMAIN="$(echo "${EMAIL#*@}" | tr '[:upper:]' '[:lower:]')"
+if [[ -z "$LOCAL_PART" || -z "$DOMAIN" ]]; then
+  echo "Error: invalid email address '${EMAIL}' (empty local-part or domain)" >&2
+  exit 1
+fi
 
 HASH_HEX="$(python3 - "$LOCAL_PART" << 'PYEOF'
 import hashlib, sys

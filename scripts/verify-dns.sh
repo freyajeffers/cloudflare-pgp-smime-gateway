@@ -30,7 +30,7 @@ check_dns() {
   local rtype="$2"
   local host="$3"
   local res
-  res="$(dig +short "$rtype" "$host" @1.1.1.1 | tr '\n' ' ')"
+  res="$({ dig +short "$rtype" "$host" @1.1.1.1 || true; } | tr '\n' ' ')"
   if [[ -n "$res" ]]; then
     printf "  [OK]   %-34s %-5s %s -> %s\n" "$label" "$rtype" "$host" "$res"
   else
@@ -64,7 +64,10 @@ for url in \
   "https://openpgpkey.${SUBDOMAIN}/.well-known/openpgpkey/${SUBDOMAIN}/hu/${WKD_HASH}?l=${WKD_LOCAL}" \
   "https://${SUBDOMAIN}/.well-known/openpgpkey/policy" \
   "https://${SUBDOMAIN}/.well-known/openpgpkey/hu/${WKD_HASH}?l=${WKD_LOCAL}"; do
-  code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 8 "$url" || echo "ERR")"
+  code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 8 "$url" 2>/dev/null || true)"
+  if [[ -z "$code" || "$code" == "000" ]]; then
+    code="ERR"
+  fi
   printf "  [%s] %s\n" "$code" "$url"
 done
 

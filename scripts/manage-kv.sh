@@ -33,12 +33,20 @@ case "$CMD" in
   pin-pgp)
     EMAIL="$(echo "${2:?Usage: $0 pin-pgp <email> <public-key.asc>}" | tr '[:upper:]' '[:lower:]')"
     FILE="${3:?Usage: $0 pin-pgp <email> <public-key.asc>}"
+    if [[ ! -f "$FILE" ]]; then
+      echo "Error: file not found: ${FILE}" >&2
+      exit 1
+    fi
     npx wrangler kv key put "key:${EMAIL}" --path="$FILE" --binding="$BINDING" --remote
     echo "Pinned OpenPGP public key for ${EMAIL} at key:${EMAIL}"
     ;;
   pin-smime)
     EMAIL="$(echo "${2:?Usage: $0 pin-smime <email> <cert.pem>}" | tr '[:upper:]' '[:lower:]')"
     FILE="${3:?Usage: $0 pin-smime <email> <cert.pem>}"
+    if [[ ! -f "$FILE" ]]; then
+      echo "Error: file not found: ${FILE}" >&2
+      exit 1
+    fi
     npx wrangler kv key put "smime-cert:${EMAIL}" --path="$FILE" --binding="$BINDING" --remote
     echo "Pinned S/MIME certificate for ${EMAIL} at smime-cert:${EMAIL}"
     ;;
