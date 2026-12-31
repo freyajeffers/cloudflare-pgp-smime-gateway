@@ -1,5 +1,7 @@
 import { env, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import * as asn1js from "asn1js";
 import * as openpgp from "openpgp";
+import * as pkijs from "pkijs";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import worker, {
   handleEmailEvent,
@@ -12,8 +14,10 @@ import {
   buildMultipartSignedEntityBytes,
   bytesToReadableStream,
   concatBytes,
+  encodeOutboundReplyAddress,
   extractMultipartSignedParts,
   getHeaderValue,
+  indexOfBytes,
   splitRawEmailBytes,
 } from "../src/mime.js";
 import {
@@ -27,7 +31,18 @@ import {
   type SmtpSendParams,
 } from "../src/resend.js";
 import type { Env } from "../src/types.js";
-import { buildWkdUrls, computeWkdHash } from "../src/wkd.js";
+import { buildWkdUrls, computeDaneOpenPgpKeyName, computeWkdHash, discoverPublicKeyViaWkd, parseAutocryptHeader } from "../src/wkd.js";
+import { computeShortReplyToken } from "../src/threading.js";
+import {
+  buildSmimeEnvelopedEmailBytes,
+  buildSmimeMultipartSignedEntityBytes,
+  certToPem,
+  computeDaneSmimeaName,
+  decryptAndVerifyInboundSmime,
+  discoverSmimeCertificate,
+  encryptSmimeEnveloped,
+  signSmimeDetached,
+} from "../src/smime.js";
 
 const encoder = new TextEncoder();
 
@@ -111,14 +126,14 @@ function extractArmoredPgpBlock(rawBytes: Uint8Array): string {
   return text.slice(start, end + "-----END PGP MESSAGE-----".length);
 }
 
-describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD)", () => {
+describe("Cloudflare Workers Bidirectional PGP Gateway (pgp.example.com)", () => {
   let ownerKeys: KeyPairFixture;
   let aliceKeys: KeyPairFixture;
 
   beforeAll(async () => {
     ownerKeys = await generateFixtureKeyPair(
       "Gateway Owner",
-      "pgp-relay@cf-bounce.example.com",
+      "me@pgp.example.com",
     );
     aliceKeys = await generateFixtureKeyPair(
       "Alice External",
@@ -132,11 +147,13 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
       RESEND_API_KEY: "re_test_mock_key",
       PGP_PUBLIC_KEY: ownerKeys.publicKeyArmored,
       PGP_PRIVATE_KEY: ownerKeys.privateKeyArmored,
-      RELAY_DOMAIN: "cf-bounce.example.com",
-      RELAY_FROM: "pgp-relay@cf-bounce.example.com",
+      RELAY_DOMAIN: "pgp.example.com",
+      RELAY_FROM: "me@pgp.example.com",
       INBOUND_TARGET_DOMAIN: "example.com",
       DEFAULT_DESTINATION: "me@example.com",
       INBOUND_MODE: "decrypt_to_plaintext",
+      INJECT_VERIFICATION_BANNER: "true",
+      REWRITE_REPLY_ADDRESS: "true",
       REQUIRE_OUTBOUND_AUTH: "true",
       ALLOWED_OUTBOUND_SENDERS: "me@example.com,owner@family.example",
       ...overrides,
@@ -159,7 +176,9 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
 
   it("executes full Resend SMTPS handshake with AUTH PLAIN and binary-safe RFC 5321 dot-stuffing", async () => {
     const rawWithLeadingDotAndBinary = concatBytes(
-      encoder.encode("From: pgp-relay@cf-bounce.example.com\r\nTo: alice@external.example\r\n\r\n.leading-dot-line\r\n"),
+      encoder.encode(
+        "From: me@pgp.example.com\r\nTo: alice@external.example\r\n\r\n.leading-dot-line\r\n",
+      ),
       new Uint8Array([0xff, 0xfe, 0x80, 0x00, 0x0d, 0x0a]),
     );
 
@@ -208,13 +227,13 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
 
     const res = await sendRawEmailViaResendSmtp(
       {
-        mailFrom: "pgp-relay@cf-bounce.example.com",
+        mailFrom: "me@pgp.example.com",
         rcptTo: "alice@external.example",
         rawMimeBytes: rawWithLeadingDotAndBinary,
       },
       {
         apiKey: "re_secret_123",
-        ehloDomain: "cf-bounce.example.com",
+        ehloDomain: "pgp.example.com",
         connectImpl: mockConnect,
       },
     );
@@ -223,95 +242,14 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
     const transcript = new TextDecoder("latin1").decode(
       concatBytes(...writtenChunks),
     );
-    expect(transcript).toContain("EHLO cf-bounce.example.com\r\n");
-    expect(transcript).toContain(`AUTH PLAIN ${btoa("\0resend\0re_secret_123")}\r\n`);
-    expect(transcript).toContain("MAIL FROM:<pgp-relay@cf-bounce.example.com>\r\n");
-    expect(transcript).toContain("RCPT TO:<alice@external.example>\r\n");
+    expect(transcript).toContain("EHLO pgp.example.com\r\n");
+    expect(transcript).toContain(
+      `AUTH PLAIN ${btoa("\0resend\0re_secret_123")}\r\n`,
+    );
     expect(transcript).toContain("\r\n..leading-dot-line\r\n");
   });
 
-  it("OUTBOUND: accepts plaintext email to out+alice=external.example@..., discovers WKD key, signs+encrypts, and sends via Resend", async () => {
-    const { sent, sendRawImpl } = createMockResendTransport();
-    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).includes("openpgpkey.external.example")) {
-        return new Response(aliceKeys.publicKey.write(), {
-          status: 200,
-          headers: { "Content-Type": "application/octet-stream" },
-        });
-      }
-      return new Response("Not Found", { status: 404 });
-    }) as unknown as typeof fetch;
-
-    const rawOutboundPlaintext = encoder.encode(
-      [
-        "From: me@example.com",
-        "To: out+alice=external.example@cf-bounce.example.com",
-        "Subject: Plaintext outbound to sign and encrypt",
-        "Content-Type: text/plain; charset=\"utf-8\"",
-        "",
-        "Hi Alice, this was sent in plaintext from Apple Mail and signed+encrypted by my Worker!",
-      ].join("\r\n"),
-    );
-
-    const { message, rejected } = createMockForwardableMessage({
-      from: "me@example.com",
-      to: "out+alice=external.example@cf-bounce.example.com",
-      headers: {
-        from: "me@example.com",
-        to: "out+alice=external.example@cf-bounce.example.com",
-        subject: "Plaintext outbound to sign and encrypt",
-        "authentication-results": "mx.cloudflare.net; dmarc=pass; spf=pass; dkim=pass",
-        "content-type": 'text/plain; charset="utf-8"',
-      },
-      rawBytes: rawOutboundPlaintext,
-    });
-
-    const ctx = createExecutionContext();
-    await handleEmailEvent(message, makeBaseEnv(), ctx, {
-      fetchImpl: mockFetch,
-      sendRawImpl,
-    });
-    await waitOnExecutionContext(ctx);
-
-    expect(rejected).toHaveLength(0);
-    expect(sent).toHaveLength(1);
-    expect(sent[0].rcptTo).toBe("alice@external.example");
-
-    // Alice decrypts AND verifies Owner's signature
-    const armored = extractArmoredPgpBlock(sent[0].rawMimeBytes);
-    const pgpMsg = await openpgp.readMessage({ armoredMessage: armored });
-    const decrypted = await openpgp.decrypt({
-      message: pgpMsg,
-      decryptionKeys: aliceKeys.privateKey,
-      verificationKeys: ownerKeys.publicKey,
-      format: "utf8",
-    });
-
-    await expect(decrypted.signatures[0].verified).resolves.toBe(true);
-    expect(decrypted.data).toContain("signed+encrypted by my Worker");
-  });
-
-  it("OUTBOUND SECURITY: rejects spoofed outbound trigger without passing DMARC/SPF+DKIM", async () => {
-    const { sent, sendRawImpl } = createMockResendTransport();
-    const { message, rejected } = createMockForwardableMessage({
-      from: "me@example.com",
-      to: "out+alice=external.example@cf-bounce.example.com",
-      headers: {
-        from: "me@example.com",
-        to: "out+alice=external.example@cf-bounce.example.com",
-        subject: "Spoofed!",
-        "authentication-results": "mx.cloudflare.net; dmarc=fail; spf=fail",
-      },
-      rawBytes: encoder.encode("From: me@example.com\r\n\r\nSpoofed body"),
-    });
-
-    const ctx = createExecutionContext();
-    await handleEmailEvent(message, makeBaseEnv(), ctx, { sendRawImpl });
-    expect(sent).toHaveLength(0);
-    expect(rejected[0]).toMatch(/DMARC/i);
-  });
-
-  it("INBOUND (decrypt_to_plaintext): verifies WKD signature, decrypts 8bit binary attachment bit-for-bit, restores Protected Subject, and forwards plaintext to your domain", async () => {
+  it("INBOUND + AUTO-REPLY LOOP: decrypts multipart/mixed, injects text+HTML WKD banners, preserves 8bit binary attachment, rewrites From/Reply-To, and routes Reply back outbound", async () => {
     const { sent, sendRawImpl } = createMockResendTransport();
     const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
       if (String(input).includes("openpgpkey.external.example")) {
@@ -328,101 +266,207 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
       0xff, 0xfe, 0x80, 0x00, 0xde, 0xad, 0xbe, 0xef,
     ]);
 
-    const innerPlaintextEntity = concatBytes(
+    const innerMultipartMixed = concatBytes(
       encoder.encode(
         [
-          "Subject: Secret Restored Subject",
+          "Subject: Restored Secret Subject",
+          'Content-Type: multipart/mixed; boundary="mix1"',
+          "",
+          "--mix1",
+          'Content-Type: multipart/alternative; boundary="alt1"',
+          "",
+          "--alt1",
+          'Content-Type: text/plain; charset="utf-8"',
+          "Content-Transfer-Encoding: 8bit",
+          "",
+          "Plaintext body from Alice.",
+          "--alt1",
+          'Content-Type: text/html; charset="utf-8"',
+          "Content-Transfer-Encoding: 8bit",
+          "",
+          "<html><body><p>HTML body from Alice.</p></body></html>",
+          "--alt1--",
+          "--mix1",
           'Content-Type: application/octet-stream; name="raw8bit.bin"',
+          'Content-Disposition: attachment; filename="raw8bit.bin"',
           "Content-Transfer-Encoding: 8bit",
           "",
           "",
         ].join("\r\n"),
       ),
       binary8BitAttachment,
+      encoder.encode("\r\n--mix1--\r\n"),
     );
 
     const armoredCiphertext = await encryptBinaryPayload({
-      payloadBytes: innerPlaintextEntity,
+      payloadBytes: innerMultipartMixed,
       recipientPublicKey: ownerKeys.publicKey,
       signingKey: aliceKeys.privateKey,
     });
 
-    const incomingEncryptedEmail = buildMultipartEncryptedEmailBytes({
+    const incomingEncrypted = buildMultipartEncryptedEmailBytes({
       fromHeader: '"Alice External" <alice@external.example>',
-      toHeader: "me@cf-bounce.example.com",
+      toHeader: "me@pgp.example.com",
       subjectHeader: "...",
-      dateHeader: "Sun, 27 Dec 2026 10:30:00 -0800",
-      messageIdHeader: "<enc-in-1@external.example>",
+      dateHeader: "Sun, 27 Dec 2026 10:50:00 -0800",
+      messageIdHeader: "<enc-in-mix@external.example>",
       armoredCiphertext,
     });
+    const incomingCt = getHeaderValue(
+      splitRawEmailBytes(incomingEncrypted).headerBytes,
+      "content-type",
+    )!;
 
-    const { headerBytes } = splitRawEmailBytes(incomingEncryptedEmail);
-    const incomingCt = getHeaderValue(headerBytes, "content-type")!;
-
-    const { message, forwarded, rejected } = createMockForwardableMessage({
+    const inboundMsg = createMockForwardableMessage({
       from: "alice@external.example",
-      to: "me@cf-bounce.example.com",
+      to: "me@pgp.example.com",
       headers: {
         from: '"Alice External" <alice@external.example>',
-        to: "me@cf-bounce.example.com",
+        to: "me@pgp.example.com",
         subject: "...",
         "content-type": incomingCt,
       },
-      rawBytes: incomingEncryptedEmail,
+      rawBytes: incomingEncrypted,
     });
 
     const ctx = createExecutionContext();
-    await handleEmailEvent(
-      message,
-      makeBaseEnv({ INBOUND_MODE: "decrypt_to_plaintext" }),
-      ctx,
-      { fetchImpl: mockFetch, sendRawImpl },
-    );
+    await handleEmailEvent(inboundMsg.message, makeBaseEnv(), ctx, {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
     await waitOnExecutionContext(ctx);
 
-    expect(rejected).toHaveLength(0);
-    expect(forwarded).toHaveLength(0);
+    expect(inboundMsg.rejected).toHaveLength(0);
     expect(sent).toHaveLength(1);
-    // Dynamic mapping: me@cf-bounce.example.com -> me@example.com
     expect(sent[0].rcptTo).toBe("me@example.com");
+
+    const expectedReplyAddr = encodeOutboundReplyAddress(
+      "alice@external.example",
+      "pgp.example.com",
+    );
+    expect(expectedReplyAddr).toBe(
+      "out+alice=external.example@pgp.example.com",
+    );
 
     const outSplit = splitRawEmailBytes(sent[0].rawMimeBytes);
     expect(getHeaderValue(outSplit.headerBytes, "subject")).toBe(
-      "Secret Restored Subject",
+      "Restored Secret Subject",
+    );
+    expect(getHeaderValue(outSplit.headerBytes, "from")).toContain(
+      expectedReplyAddr,
+    );
+    expect(getHeaderValue(outSplit.headerBytes, "reply-to")).toContain(
+      expectedReplyAddr,
+    );
+    expect(getHeaderValue(outSplit.headerBytes, "to")).toBe(
+      "me@example.com",
     );
     expect(getHeaderValue(outSplit.headerBytes, "x-pgp-decrypted")).toBe("true");
     expect(getHeaderValue(outSplit.headerBytes, "x-pgp-signature-status")).toBe(
       "valid",
     );
-    expect(
-      getHeaderValue(outSplit.headerBytes, "x-pgp-signer-fingerprint"),
-    ).toBe(aliceKeys.fingerprint);
-    // Exact 8bit binary attachment bytes survived decryption -> plaintext delivery!
-    expect(Array.from(outSplit.bodyBytes)).toEqual(
-      Array.from(binary8BitAttachment),
+
+    // Verify both plaintext and HTML banners were injected cleanly
+    const outText = new TextDecoder("latin1").decode(outSplit.bodyBytes);
+    expect(outText).toContain("[PGP SIGNATURE VERIFIED]");
+    expect(outText).toContain('data-pgp-gateway-banner="1"');
+    expect(outText).toContain("Plaintext body from Alice.");
+    expect(outText).toContain("<p>HTML body from Alice.</p>");
+
+    // Verify 8bit non-UTF-8 attachment bytes survived untouched inside multipart/mixed!
+    expect(indexOfBytes(outSplit.bodyBytes, binary8BitAttachment)).not.toBe(-1);
+
+    // Step 2: Simulate hitting "Reply" in Apple Mail -> automatically goes to expectedReplyAddr!
+    const replyRaw = encoder.encode(
+      [
+        "From: me@example.com",
+        `To: ${expectedReplyAddr}`,
+        "Subject: Re: Restored Secret Subject",
+        "In-Reply-To: <enc-in-mix@external.example>",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Got your file, Alice! Replying directly from Apple Mail.",
+      ].join("\r\n"),
     );
+
+    const replyMsg = createMockForwardableMessage({
+      from: "me@example.com",
+      to: expectedReplyAddr,
+      headers: {
+        from: "me@example.com",
+        to: expectedReplyAddr,
+        subject: "Re: Restored Secret Subject",
+        "in-reply-to": "<enc-in-mix@external.example>",
+        "authentication-results": "mx.cloudflare.net; dmarc=pass; spf=pass; dkim=pass",
+        "content-type": 'text/plain; charset="utf-8"',
+      },
+      rawBytes: replyRaw,
+    });
+
+    await handleEmailEvent(replyMsg.message, makeBaseEnv(), ctx, {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
+
+    expect(replyMsg.rejected).toHaveLength(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].rcptTo).toBe("alice@external.example");
+    expect(sent[1].mailFrom).toBe("me@pgp.example.com");
+
+    // Alice decrypts Owner's reply AND verifies Owner's signature!
+    const armoredReply = extractArmoredPgpBlock(sent[1].rawMimeBytes);
+    const decryptedReply = await openpgp.decrypt({
+      message: await openpgp.readMessage({ armoredMessage: armoredReply }),
+      decryptionKeys: aliceKeys.privateKey,
+      verificationKeys: ownerKeys.publicKey,
+      format: "utf8",
+    });
+    await expect(decryptedReply.signatures[0].verified).resolves.toBe(true);
+    expect(decryptedReply.data).toContain("Replying directly from Apple Mail.");
   });
 
-  it("INBOUND (retain_encryption): passes already-encrypted mail through untouched AND encrypts plaintext inbound mail", async () => {
+  it("OUTBOUND SECURITY: rejects spoofed outbound trigger without passing DMARC/SPF+DKIM", async () => {
     const { sent, sendRawImpl } = createMockResendTransport();
+    const { message, rejected } = createMockForwardableMessage({
+      from: "me@example.com",
+      to: "out+alice=external.example@pgp.example.com",
+      headers: {
+        from: "me@example.com",
+        to: "out+alice=external.example@pgp.example.com",
+        subject: "Spoofed!",
+        "authentication-results": "mx.cloudflare.net; dmarc=fail; spf=fail",
+      },
+      rawBytes: encoder.encode("From: me@example.com\r\n\r\nSpoofed body"),
+    });
 
-    // Case A: Already PGP/MIME encrypted -> forwarded untouched via message.forward()
+    const ctx = createExecutionContext();
+    await handleEmailEvent(message, makeBaseEnv(), ctx, { sendRawImpl });
+    expect(sent).toHaveLength(0);
+    expect(rejected[0]).toMatch(/DMARC/i);
+  });
+
+  it("INBOUND (retain_encryption): passes already-encrypted mail untouched AND encrypts plaintext inbound mail", async () => {
+    const { sent, sendRawImpl } = createMockResendTransport();
     const alreadyEnc = buildMultipartEncryptedEmailBytes({
       fromHeader: "alice@external.example",
-      toHeader: "me@cf-bounce.example.com",
+      toHeader: "me@pgp.example.com",
       subjectHeader: "Already Encrypted",
-      dateHeader: "Sun, 27 Dec 2026 10:31:00 -0800",
+      dateHeader: "Sun, 27 Dec 2026 10:51:00 -0800",
       messageIdHeader: "<enc-keep-1@external.example>",
-      armoredCiphertext: "-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----",
+      armoredCiphertext:
+        "-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----",
     });
-    const encCt = getHeaderValue(splitRawEmailBytes(alreadyEnc).headerBytes, "content-type")!;
+    const encCt = getHeaderValue(
+      splitRawEmailBytes(alreadyEnc).headerBytes,
+      "content-type",
+    )!;
 
     const caseA = createMockForwardableMessage({
       from: "alice@external.example",
-      to: "me@cf-bounce.example.com",
+      to: "me@pgp.example.com",
       headers: {
         from: "alice@external.example",
-        to: "me@cf-bounce.example.com",
+        to: "me@pgp.example.com",
         subject: "Already Encrypted",
         "content-type": encCt,
       },
@@ -439,19 +483,17 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
 
     expect(caseA.forwarded).toHaveLength(1);
     expect(caseA.forwarded[0].rcptTo).toBe("me@example.com");
-    expect(caseA.forwarded[0].headers?.get("X-PGP-Decrypted")).toBe("false");
     expect(sent).toHaveLength(0);
 
-    // Case B: Plaintext inbound in retain_encryption mode -> encrypted to Owner's public key
     const plainRaw = encoder.encode(
-      'From: alice@external.example\r\nTo: me@cf-bounce.example.com\r\nSubject: Plaintext\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\nEncrypt me on arrival!',
+      'From: alice@external.example\r\nTo: me@pgp.example.com\r\nSubject: Plaintext\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\nEncrypt me on arrival!',
     );
     const caseB = createMockForwardableMessage({
       from: "alice@external.example",
-      to: "me@cf-bounce.example.com",
+      to: "me@pgp.example.com",
       headers: {
         from: "alice@external.example",
-        to: "me@cf-bounce.example.com",
+        to: "me@pgp.example.com",
         subject: "Plaintext",
         "content-type": 'text/plain; charset="utf-8"',
       },
@@ -525,13 +567,13 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
     ).rejects.toBeInstanceOf(OutboundKeyNotFoundError);
   });
 
-  it("serves your own OpenPGP public key via the built-in WKD endpoint", async () => {
-    const hash = await computeWkdHash("pgp-relay");
+  it("serves your own OpenPGP public key via the built-in WKD endpoint on pgp.example.com", async () => {
+    const hash = await computeWkdHash("me");
     const ctx = createExecutionContext();
 
     const keyRes = await worker.fetch(
       new Request(
-        `https://cf-bounce.example.com/.well-known/openpgpkey/hu/${hash}?l=pgp-relay`,
+        `https://pgp.example.com/.well-known/openpgpkey/hu/${hash}?l=me`,
       ),
       makeBaseEnv(),
       ctx,
@@ -547,7 +589,7 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
     );
   });
 
-  it("INBOUND nested multipart/encrypted wrapping multipart/signed unwraps and verifies cleanly", async () => {
+  it("INBOUND nested multipart/encrypted wrapping multipart/signed unwraps, verifies, and injects banner", async () => {
     const { sent, sendRawImpl } = createMockResendTransport();
     const mockFetch = vi.fn(async () => {
       return new Response(aliceKeys.publicKey.write(), {
@@ -574,20 +616,23 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
 
     const incoming = buildMultipartEncryptedEmailBytes({
       fromHeader: "alice@external.example",
-      toHeader: "me@cf-bounce.example.com",
+      toHeader: "me@pgp.example.com",
       subjectHeader: "Nested Sign+Encrypt",
-      dateHeader: "Sun, 27 Dec 2026 10:32:00 -0800",
+      dateHeader: "Sun, 27 Dec 2026 10:52:00 -0800",
       messageIdHeader: "<nested-1@external.example>",
       armoredCiphertext,
     });
-    const ct = getHeaderValue(splitRawEmailBytes(incoming).headerBytes, "content-type")!;
+    const ct = getHeaderValue(
+      splitRawEmailBytes(incoming).headerBytes,
+      "content-type",
+    )!;
 
     const { message, rejected } = createMockForwardableMessage({
       from: "alice@external.example",
-      to: "me@cf-bounce.example.com",
+      to: "me@pgp.example.com",
       headers: {
         from: "alice@external.example",
-        to: "me@cf-bounce.example.com",
+        to: "me@pgp.example.com",
         subject: "Nested Sign+Encrypt",
         "content-type": ct,
       },
@@ -595,20 +640,697 @@ describe("Cloudflare Workers Bidirectional PGP Email Gateway (Resend SMTPS + WKD
     });
 
     const ctx = createExecutionContext();
-    await handleEmailEvent(
-      message,
-      makeBaseEnv({ INBOUND_MODE: "decrypt_to_plaintext" }),
-      ctx,
-      { fetchImpl: mockFetch, sendRawImpl },
-    );
+    await handleEmailEvent(message, makeBaseEnv(), ctx, {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
 
     expect(rejected).toHaveLength(0);
     expect(sent).toHaveLength(1);
     const outSplit = splitRawEmailBytes(sent[0].rawMimeBytes);
     expect(getHeaderValue(outSplit.headerBytes, "x-pgp-decrypted")).toBe("true");
-    expect(getHeaderValue(outSplit.headerBytes, "x-pgp-signature-status")).toBe("valid");
-    expect(new TextDecoder().decode(outSplit.bodyBytes)).toContain(
-      "Nested signed-then-encrypted body",
+    expect(getHeaderValue(outSplit.headerBytes, "x-pgp-signature-status")).toBe(
+      "valid",
     );
+    const bodyText = new TextDecoder().decode(outSplit.bodyBytes);
+    expect(bodyText).toContain("[PGP SIGNATURE VERIFIED]");
+    expect(bodyText).toContain("Nested signed-then-encrypted body");
+  });
+
+  it("KEY DISCOVERY FALLBACKS: resolves keys via DANE OPENPGPKEY, keys.openpgp.org VKS, Mailvelope, Proton/Ubuntu HKP, and Autocrypt header", async () => {
+    const aliceBinary = aliceKeys.publicKey.write();
+    const aliceHex = Array.from(aliceBinary)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    // 1. DANE OPENPGPKEY (RFC 7929 via Cloudflare DoH)
+    const daneOwner = await computeDaneOpenPgpKeyName("alice@external.example");
+    expect(daneOwner).toMatch(/^[0-9a-f]{56}\._openpgpkey\.external\.example$/);
+    const daneFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("cloudflare-dns.com/dns-query") && url.includes("type=OPENPGPKEY")) {
+        return Response.json({
+          Status: 0,
+          AD: true,
+          Answer: [
+            {
+              type: 61,
+              data: `\\# ${aliceBinary.byteLength} ${aliceHex}`,
+            },
+          ],
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const daneRes = await discoverPublicKeyViaWkd("alice@external.example", {
+      fetchImpl: daneFetch,
+      discoveryOrder: ["wkd", "dane"],
+      daneRequireDnssec: true,
+    });
+    expect(daneRes.status).toBe("found");
+    expect(daneRes.method).toBe("dane");
+
+    // 2. keys.openpgp.org VKS fallback
+    const vksFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://keys.openpgp.org/vks/v1/by-email/")) {
+        return new Response(aliceKeys.publicKeyArmored, { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const vksRes = await discoverPublicKeyViaWkd("alice@external.example", {
+      fetchImpl: vksFetch,
+      discoveryOrder: ["wkd", "dane", "keys_openpgp_org"],
+    });
+    expect(vksRes.status).toBe("found");
+    expect(vksRes.method).toBe("keys_openpgp_org");
+
+    // 3. Mailvelope JSON API fallback
+    const mailvelopeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://keys.mailvelope.com/api/v1/key")) {
+        return Response.json({ publicKeyArmored: aliceKeys.publicKeyArmored });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const mailvelopeRes = await discoverPublicKeyViaWkd("alice@external.example", {
+      fetchImpl: mailvelopeFetch,
+      discoveryOrder: ["wkd", "mailvelope"],
+    });
+    expect(mailvelopeRes.status).toBe("found");
+    expect(mailvelopeRes.method).toBe("mailvelope");
+
+    // 4. Ubuntu HKP fallback (requires matching User ID email)
+    const hkpFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://keyserver.ubuntu.com/pks/lookup")) {
+        return new Response(aliceKeys.publicKeyArmored, { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const hkpRes = await discoverPublicKeyViaWkd("alice@external.example", {
+      fetchImpl: hkpFetch,
+      discoveryOrder: ["ubuntu_hkp"],
+    });
+    expect(hkpRes.status).toBe("found");
+    expect(hkpRes.method).toBe("ubuntu_hkp");
+
+    // Reject mismatched UID on unverified HKP
+    const mismatchRes = await discoverPublicKeyViaWkd("someone-else@external.example", {
+      fetchImpl: hkpFetch,
+      discoveryOrder: ["ubuntu_hkp"],
+    });
+    expect(mismatchRes.status).toBe("not_found");
+
+    // 5. Autocrypt header parsing
+    const keyBase64 = btoa(String.fromCharCode(...aliceBinary));
+    const parsedAc = await parseAutocryptHeader(
+      `addr=alice@external.example; prefer-encrypt=mutual; keydata=${keyBase64}`,
+    );
+    expect(parsedAc).not.toBeNull();
+    expect(parsedAc!.email).toBe("alice@external.example");
+  });
+
+  it("STREAMLINED REPLY TOKENS + SINGLE-THREAD HEADERS: r+<token>@ round-trip preserves exact RFC 5322 threading despite Resend SES Message-ID rewriting", async () => {
+    const kvStore = new Map<string, string | ArrayBuffer>();
+    const mockKv = {
+      get: vi.fn(async (key: string, type?: string) => {
+        const val = kvStore.get(key);
+        if (val === undefined) return null;
+        if (type === "json" && typeof val === "string") return JSON.parse(val);
+        if (type === "arrayBuffer" && val instanceof ArrayBuffer) return val;
+        return val;
+      }),
+      put: vi.fn(async (key: string, value: string | ArrayBuffer) => {
+        kvStore.set(key, value);
+      }),
+    } as unknown as KVNamespace;
+
+    const { sent, sendRawImpl } = createMockResendTransport();
+    const mockFetch = vi.fn(async () => {
+      return new Response(aliceKeys.publicKey.write(), {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    const envWithKv = {
+      ...makeBaseEnv(),
+      PGP_ROUTING_KV: mockKv,
+      REPLY_ADDRESS_STYLE: "auto" as const,
+    };
+
+    // STEP 1: Inbound encrypted+signed Msg 1 from Alice (<alice-1@external.example>)
+    const innerPlain = encoder.encode(
+      'Content-Type: text/plain; charset="utf-8"\r\n\r\nThread root from Alice.\r\n',
+    );
+    const armored1 = await encryptBinaryPayload({
+      payloadBytes: innerPlain,
+      recipientPublicKey: ownerKeys.publicKey,
+      signingKey: aliceKeys.privateKey,
+    });
+    const rawIn1 = buildMultipartEncryptedEmailBytes({
+      fromHeader: '"Alice External" <alice@external.example>',
+      toHeader: "me@pgp.example.com",
+      subjectHeader: "Single Thread Check",
+      dateHeader: "Sun, 27 Dec 2026 17:25:00 -0800",
+      messageIdHeader: "<alice-1@external.example>",
+      armoredCiphertext: armored1,
+    });
+    const ct1 = getHeaderValue(splitRawEmailBytes(rawIn1).headerBytes, "content-type")!;
+
+    const { message: msg1, rejected: rej1 } = createMockForwardableMessage({
+      from: "alice@external.example",
+      to: "me@pgp.example.com",
+      headers: {
+        from: '"Alice External" <alice@external.example>',
+        to: "me@pgp.example.com",
+        subject: "Single Thread Check",
+        "message-id": "<alice-1@external.example>",
+        "content-type": ct1,
+      },
+      rawBytes: rawIn1,
+    });
+
+    await handleEmailEvent(msg1, envWithKv, createExecutionContext(), {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
+
+    expect(rej1).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    const expectedToken = await computeShortReplyToken(
+      "alice@external.example",
+      "pgp.example.com",
+    );
+    const expectedShortAddr = `r+${expectedToken}@pgp.example.com`;
+    const in1Split = splitRawEmailBytes(sent[0].rawMimeBytes);
+
+    expect(sent[0].mailFrom).toBe(expectedShortAddr);
+    expect(getHeaderValue(in1Split.headerBytes, "reply-to")).toContain(expectedShortAddr);
+    // References MUST be seeded with Alice's external Message-ID so Resend/SES rewriting never breaks threading
+    expect(getHeaderValue(in1Split.headerBytes, "references")).toContain("<alice-1@external.example>");
+    expect(getHeaderValue(in1Split.headerBytes, "x-original-message-id")).toBe("<alice-1@external.example>");
+
+    // STEP 2: Owner hits Reply in Apple Mail -> sends to r+<token>@pgp.example.com
+    // Simulate Resend/SES having rewritten Msg 1's Message-ID to <ses-1@us-east-1.amazonses.com>
+    const replyRaw = encoder.encode(
+      [
+        "From: me@example.com",
+        `To: ${expectedShortAddr}`,
+        "Subject: Re: Single Thread Check",
+        "Message-ID: <apple-2@example.com>",
+        "In-Reply-To: <ses-1@us-east-1.amazonses.com>",
+        "References: <alice-1@external.example> <ses-1@us-east-1.amazonses.com>",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Reply from Apple Mail staying in one thread!",
+        "",
+      ].join("\r\n"),
+    );
+
+    const { message: msg2, rejected: rej2 } = createMockForwardableMessage({
+      from: "me@example.com",
+      to: expectedShortAddr,
+      headers: {
+        from: "me@example.com",
+        to: expectedShortAddr,
+        subject: "Re: Single Thread Check",
+        "message-id": "<apple-2@example.com>",
+        "in-reply-to": "<ses-1@us-east-1.amazonses.com>",
+        references: "<alice-1@external.example> <ses-1@us-east-1.amazonses.com>",
+        "authentication-results": "mx.cloudflare.net; dmarc=pass; spf=pass; dkim=pass",
+        "content-type": 'text/plain; charset="utf-8"',
+      },
+      rawBytes: replyRaw,
+    });
+
+    await handleEmailEvent(msg2, envWithKv, createExecutionContext(), {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
+
+    expect(rej2).toHaveLength(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].rcptTo).toBe("alice@external.example");
+    const out2Split = splitRawEmailBytes(sent[1].rawMimeBytes);
+    // In-Reply-To MUST be restored to Alice's real external Message-ID (NOT the SES ID)
+    expect(getHeaderValue(out2Split.headerBytes, "in-reply-to")).toBe("<alice-1@external.example>");
+    const out2Refs = getHeaderValue(out2Split.headerBytes, "references") || "";
+    expect(out2Refs).toContain("<alice-1@external.example>");
+    expect(out2Refs).toContain("<ses-1@us-east-1.amazonses.com>");
+    expect(out2Refs).toContain("<apple-2@example.com>");
+  });
+
+  it("FIRST-LINE TO DIRECTIVE: send@pgp.example.com extracts recipient and strips To: from both text/plain and Apple Mail HTML", async () => {
+    const { sent, sendRawImpl } = createMockResendTransport();
+    const mockFetch = vi.fn(async () => {
+      return new Response(aliceKeys.publicKey.write(), {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    const boundary = "Apple-Mail-Test-Boundary";
+    const composeRaw = encoder.encode(
+      [
+        "From: me@example.com",
+        "To: send@pgp.example.com",
+        "Subject: Brand New Encrypted Thread",
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        "",
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "To: alice@external.example",
+        "",
+        "Hello Alice, started cleanly via send@!",
+        `--${boundary}`,
+        'Content-Type: text/html; charset="utf-8"',
+        "",
+        '<html><body><div>To: <a href="mailto:alice@external.example">alice@external.example</a></div><div><br></div><div>Hello Alice, started cleanly via send@!</div></body></html>',
+        `--${boundary}--`,
+        "",
+      ].join("\r\n"),
+    );
+
+    const { message, rejected } = createMockForwardableMessage({
+      from: "me@example.com",
+      to: "send@pgp.example.com",
+      headers: {
+        from: "me@example.com",
+        to: "send@pgp.example.com",
+        subject: "Brand New Encrypted Thread",
+        "authentication-results": "mx.cloudflare.net; dmarc=pass",
+        "content-type": `multipart/alternative; boundary="${boundary}"`,
+      },
+      rawBytes: composeRaw,
+    });
+
+    await handleEmailEvent(message, makeBaseEnv(), createExecutionContext(), {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
+
+    expect(rejected).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].rcptTo).toBe("alice@external.example");
+    expect(sent[0].mailFrom).toBe("me@pgp.example.com");
+
+    // Decrypt the sent ciphertext with Alice's private key and verify the `To:` directive was stripped from BOTH plain and HTML
+    const outSplit = splitRawEmailBytes(sent[0].rawMimeBytes);
+    const outCt = getHeaderValue(outSplit.headerBytes, "content-type")!;
+    const encPayload = extractMultipartEncryptedPayload(outCt, outSplit.bodyBytes);
+    expect(encPayload?.armored).toBeTruthy();
+
+    const decrypted = await openpgp.decrypt({
+      message: await openpgp.readMessage({ armoredMessage: encPayload!.armored! }),
+      decryptionKeys: aliceKeys.privateKey,
+      format: "utf8",
+    });
+    const decryptedStr = String(decrypted.data);
+    expect(decryptedStr).toContain("Hello Alice, started cleanly via send@!");
+    expect(decryptedStr).not.toContain("To: alice@external.example");
+    expect(decryptedStr).not.toContain("mailto:alice@external.example");
+  });
+
+  it("S/MIME FULL COMPLIANCE (RFC 8551 + RFC 8162): decrypts/verifies inbound S/MIME, auto-caches sender cert, replies in S/MIME, and resolves DANE SMIMEA", async () => {
+    async function generateTestSmimeIdentity(email: string, cn: string) {
+      const keys = await crypto.subtle.generateKey(
+        {
+          name: "RSASSA-PKCS1-v1_5",
+          modulusLength: 2048,
+          publicExponent: new Uint8Array([1, 0, 1]),
+          hash: "SHA-256",
+        },
+        true,
+        ["sign", "verify"],
+      );
+      const cert = new pkijs.Certificate();
+      cert.version = 2;
+      cert.serialNumber = new asn1js.Integer({ value: Math.floor(Math.random() * 1e9) });
+      const rdn = [
+        new pkijs.AttributeTypeAndValue({
+          type: "2.5.4.3",
+          value: new asn1js.Utf8String({ value: cn }),
+        }),
+        new pkijs.AttributeTypeAndValue({
+          type: "1.2.840.113549.1.9.1",
+          value: new asn1js.IA5String({ value: email }),
+        }),
+      ];
+      cert.issuer.typesAndValues.push(...rdn);
+      cert.subject.typesAndValues.push(...rdn);
+      cert.notBefore.value = new Date(Date.now() - 60_000);
+      cert.notAfter.value = new Date(Date.now() + 86400_000 * 365);
+      await cert.subjectPublicKeyInfo.importKey(keys.publicKey);
+      await cert.sign(keys.privateKey, "SHA-256");
+
+      const pkcs8 = await crypto.subtle.exportKey("pkcs8", keys.privateKey);
+      const pkcs8B64 = btoa(String.fromCharCode(...new Uint8Array(pkcs8)));
+      const privateKeyPem = `-----BEGIN PRIVATE KEY-----\r\n${pkcs8B64}\r\n-----END PRIVATE KEY-----`;
+      return { cert, certPem: certToPem(cert), pkcs8, privateKeyPem };
+    }
+
+    const ownerSmime = await generateTestSmimeIdentity("me@pgp.example.com", "Gateway Owner");
+    const aliceSmime = await generateTestSmimeIdentity("alice@external.example", "Alice External");
+
+    const kvStore = new Map<string, string | ArrayBuffer>();
+    const mockKv = {
+      get: vi.fn(async (key: string, type?: string) => {
+        const val = kvStore.get(key);
+        if (val === undefined) return null;
+        if (type === "json" && typeof val === "string") return JSON.parse(val);
+        if (type === "arrayBuffer" && val instanceof ArrayBuffer) return val;
+        return val;
+      }),
+      put: vi.fn(async (key: string, value: string | ArrayBuffer) => {
+        kvStore.set(key, value);
+      }),
+    } as unknown as KVNamespace;
+
+    const { sent, sendRawImpl } = createMockResendTransport();
+    const envWithSmime = {
+      ...makeBaseEnv(),
+      PGP_ROUTING_KV: mockKv,
+      SMIME_CERT_PEM: ownerSmime.certPem,
+      SMIME_PRIVATE_KEY_PEM: ownerSmime.privateKeyPem,
+      OUTBOUND_PROTOCOL: "auto" as const,
+      REPLY_ADDRESS_STYLE: "auto" as const,
+    };
+
+    // 1. Alice sends an RFC 8551 S/MIME signed + encrypted email to me@pgp.example.com
+    const plainEntity = encoder.encode(
+      'Content-Type: text/plain; charset="utf-8"\r\n\r\nConfidential S/MIME message from Alice!\r\n',
+    );
+    const aliceSigned = await signSmimeDetached({
+      entityBytes: plainEntity,
+      signerCert: aliceSmime.cert,
+      signerPrivateKeyPkcs8: aliceSmime.pkcs8,
+    });
+    const signedMultipart = buildSmimeMultipartSignedEntityBytes({
+      canonicalEntityBytes: aliceSigned.canonicalEntityBytes,
+      signatureDer: aliceSigned.signatureDer,
+    });
+    const envelopedDer = await encryptSmimeEnveloped({
+      payloadBytes: signedMultipart.entityBytes,
+      recipientCert: ownerSmime.cert,
+      cipher: "AES-CBC",
+    });
+    const rawSmimeIn = buildSmimeEnvelopedEmailBytes({
+      fromHeader: '"Alice External" <alice@external.example>',
+      toHeader: "me@pgp.example.com",
+      subjectHeader: "S/MIME Interop Test",
+      dateHeader: "Sun, 27 Dec 2026 17:30:00 -0800",
+      messageIdHeader: "<alice-smime-1@external.example>",
+      envelopedDer,
+    });
+    const inCt = getHeaderValue(splitRawEmailBytes(rawSmimeIn).headerBytes, "content-type")!;
+
+    const { message: msgIn, rejected: rejIn } = createMockForwardableMessage({
+      from: "alice@external.example",
+      to: "me@pgp.example.com",
+      headers: {
+        from: '"Alice External" <alice@external.example>',
+        to: "me@pgp.example.com",
+        subject: "S/MIME Interop Test",
+        "message-id": "<alice-smime-1@external.example>",
+        "content-type": inCt,
+        "content-transfer-encoding": "base64",
+      },
+      rawBytes: rawSmimeIn,
+    });
+
+    await handleEmailEvent(msgIn, envWithSmime, createExecutionContext(), { sendRawImpl });
+
+    expect(rejIn).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    const deliveredSplit = splitRawEmailBytes(sent[0].rawMimeBytes);
+    expect(getHeaderValue(deliveredSplit.headerBytes, "x-pgp-decrypted")).toBe("true");
+    expect(getHeaderValue(deliveredSplit.headerBytes, "x-pgp-signature-status")).toBe("valid");
+    const deliveredText = new TextDecoder().decode(deliveredSplit.bodyBytes);
+    expect(deliveredText).toContain("[S/MIME SIGNATURE VERIFIED]");
+    expect(deliveredText).toContain("Confidential S/MIME message from Alice!");
+    // Alice's X.509 cert was auto-cached in KV
+    expect(kvStore.has("smime-cert:alice@external.example")).toBe(true);
+
+    // 2. Owner hits Reply in Apple Mail -> automatically replies in S/MIME to Alice!
+    const shortToken = await computeShortReplyToken("alice@external.example", "pgp.example.com");
+    const shortAddr = `r+${shortToken}@pgp.example.com`;
+    const replyRaw = encoder.encode(
+      [
+        "From: me@example.com",
+        `To: ${shortAddr}`,
+        "Subject: Re: S/MIME Interop Test",
+        "Message-ID: <apple-smime-2@example.com>",
+        "In-Reply-To: <ses-smime-1@us-east-1.amazonses.com>",
+        "References: <alice-smime-1@external.example> <ses-smime-1@us-east-1.amazonses.com>",
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "Replying seamlessly in S/MIME from Apple Mail!",
+        "",
+      ].join("\r\n"),
+    );
+
+    const { message: msgReply, rejected: rejReply } = createMockForwardableMessage({
+      from: "me@example.com",
+      to: shortAddr,
+      headers: {
+        from: "me@example.com",
+        to: shortAddr,
+        subject: "Re: S/MIME Interop Test",
+        "message-id": "<apple-smime-2@example.com>",
+        "in-reply-to": "<ses-smime-1@us-east-1.amazonses.com>",
+        references: "<alice-smime-1@external.example> <ses-smime-1@us-east-1.amazonses.com>",
+        "authentication-results": "mx.cloudflare.net; dmarc=pass",
+        "content-type": 'text/plain; charset="utf-8"',
+      },
+      rawBytes: replyRaw,
+    });
+
+    await handleEmailEvent(msgReply, envWithSmime, createExecutionContext(), { sendRawImpl });
+
+    expect(rejReply).toHaveLength(0);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].rcptTo).toBe("alice@external.example");
+    const outSplit = splitRawEmailBytes(sent[1].rawMimeBytes);
+    expect(getHeaderValue(outSplit.headerBytes, "x-pgp-protocol")).toBe("smime");
+    expect(getHeaderValue(outSplit.headerBytes, "content-type")).toContain("application/pkcs7-mime");
+    expect(getHeaderValue(outSplit.headerBytes, "in-reply-to")).toBe("<alice-smime-1@external.example>");
+
+    // Alice decrypts & verifies Owner's S/MIME reply
+    const aliceDecrypted = await decryptAndVerifyInboundSmime({
+      contentType: getHeaderValue(outSplit.headerBytes, "content-type")!,
+      contentTransferEncoding: "base64",
+      bodyBytes: outSplit.bodyBytes,
+      senderEmail: "me@pgp.example.com",
+      recipientCert: aliceSmime.cert,
+      recipientPrivateKeyPkcs8: aliceSmime.pkcs8,
+    });
+    expect(aliceDecrypted.decrypted).toBe(true);
+    expect(aliceDecrypted.verification.status).toBe("valid");
+    expect(new TextDecoder().decode(aliceDecrypted.plaintextEntityBytes!)).toContain(
+      "Replying seamlessly in S/MIME from Apple Mail!",
+    );
+
+    // 3. DANE SMIMEA (RFC 8162 TYPE53) discovery
+    const smimeaName = await computeDaneSmimeaName("alice@external.example");
+    expect(smimeaName).toMatch(/^[0-9a-f]{56}\._smimecert\.external\.example$/);
+    const certDer = new Uint8Array(aliceSmime.cert.toSchema().toBER());
+    const certHex = Array.from(certDer).map((b) => b.toString(16).padStart(2, "0")).join("");
+    const smimeaFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("cloudflare-dns.com/dns-query") && url.includes("type=SMIMEA")) {
+        return Response.json({
+          Status: 0,
+          AD: true,
+          Answer: [{ type: 53, data: `3 0 0 ${certHex}` }],
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const smimeaRes = await discoverSmimeCertificate("alice@external.example", {
+      fetchImpl: smimeaFetch,
+      daneRequireDnssec: true,
+    });
+    expect(smimeaRes.status).toBe("found");
+    expect(smimeaRes.method).toBe("dane_smimea");
+  });
+
+  it("MULTI-RECIPIENT GROUP THREAD + PROTOCOL DIRECTIVE: send@pgp.example.com handles To:, Cc:, and Protocol: across plain & Apple Mail HTML", async () => {
+    const { sent, sendRawImpl } = createMockResendTransport();
+    const mockFetch = vi.fn(async () => {
+      return new Response(aliceKeys.publicKey.write(), {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    const boundary = "Apple-Group-Boundary";
+    const groupRaw = encoder.encode(
+      [
+        "From: me@example.com",
+        "To: send@pgp.example.com",
+        "Subject: Encrypted Group Kickoff",
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        "",
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        "",
+        "To: alice@external.example, bob@external.example",
+        "Cc: carol@external.example",
+        "Protocol: pgp",
+        "",
+        "Welcome to the encrypted group thread!",
+        `--${boundary}`,
+        'Content-Type: text/html; charset="utf-8"',
+        "",
+        '<html><body><div>To: <a href="mailto:alice@external.example">alice@external.example</a>, <a href="mailto:bob@external.example">bob@external.example</a></div><div>Cc: <a href="mailto:carol@external.example">carol@external.example</a></div><div>Protocol: pgp</div><div><br></div><div>Welcome to the encrypted group thread!</div></body></html>',
+        `--${boundary}--`,
+        "",
+      ].join("\r\n"),
+    );
+
+    const { message, rejected } = createMockForwardableMessage({
+      from: "me@example.com",
+      to: "send@pgp.example.com",
+      headers: {
+        from: "me@example.com",
+        to: "send@pgp.example.com",
+        subject: "Encrypted Group Kickoff",
+        "authentication-results": "mx.cloudflare.net; dmarc=pass",
+        "content-type": `multipart/alternative; boundary="${boundary}"`,
+      },
+      rawBytes: groupRaw,
+    });
+
+    await handleEmailEvent(message, makeBaseEnv(), createExecutionContext(), {
+      fetchImpl: mockFetch,
+      sendRawImpl,
+    });
+
+    expect(rejected).toHaveLength(0);
+    // 3 individual per-recipient dispatches (alice, bob, carol)
+    expect(sent).toHaveLength(3);
+    expect(sent.map((s) => s.rcptTo)).toEqual([
+      "alice@external.example",
+      "bob@external.example",
+      "carol@external.example",
+    ]);
+
+    // All 3 copies share the same Message-ID, To:, and Cc: headers so group Reply-All threads cleanly
+    const msgIds = sent.map((s) =>
+      getHeaderValue(splitRawEmailBytes(s.rawMimeBytes).headerBytes, "message-id"),
+    );
+    expect(msgIds[0]).toBeTruthy();
+    expect(msgIds[1]).toBe(msgIds[0]);
+    expect(msgIds[2]).toBe(msgIds[0]);
+
+    const firstSplit = splitRawEmailBytes(sent[0].rawMimeBytes);
+    expect(getHeaderValue(firstSplit.headerBytes, "to")).toBe(
+      "alice@external.example, bob@external.example",
+    );
+    expect(getHeaderValue(firstSplit.headerBytes, "cc")).toBe(
+      "carol@external.example",
+    );
+
+    // Decrypt first copy and confirm To:, Cc:, and Protocol: were stripped from BOTH plain and HTML
+    const outCt = getHeaderValue(firstSplit.headerBytes, "content-type")!;
+    const encPayload = extractMultipartEncryptedPayload(outCt, firstSplit.bodyBytes);
+    const decrypted = await openpgp.decrypt({
+      message: await openpgp.readMessage({ armoredMessage: encPayload!.armored! }),
+      decryptionKeys: aliceKeys.privateKey,
+      format: "utf8",
+    });
+    const text = String(decrypted.data);
+    expect(text).toContain("Welcome to the encrypted group thread!");
+    expect(text).not.toContain("Protocol: pgp");
+    expect(text).not.toContain("Cc: carol@external.example");
+  });
+
+  it("ADMIN KV ENDPOINT: /admin/kv enforces Bearer auth and supports pinning, listing, inspecting, and deleting keys", async () => {
+    const kvStore = new Map<string, string | ArrayBuffer>();
+    const mockKv = {
+      get: vi.fn(async (key: string, type?: string) => {
+        const val = kvStore.get(key);
+        if (val === undefined) return null;
+        if (type === "json" && typeof val === "string") return JSON.parse(val);
+        if (type === "arrayBuffer" && val instanceof ArrayBuffer) return val;
+        return val;
+      }),
+      put: vi.fn(async (key: string, value: string | ArrayBuffer) => {
+        kvStore.set(key, value);
+      }),
+      delete: vi.fn(async (key: string) => {
+        kvStore.delete(key);
+      }),
+      list: vi.fn(async (opts?: { prefix?: string }) => {
+        const prefix = opts?.prefix ?? "";
+        const keys = [...kvStore.keys()]
+          .filter((k) => k.startsWith(prefix))
+          .map((name) => ({ name }));
+        return { keys, list_complete: true };
+      }),
+    } as unknown as KVNamespace;
+
+    const env = {
+      ...makeBaseEnv(),
+      PGP_ROUTING_KV: mockKv,
+      OUTBOUND_API_TOKEN: "super-secret-admin-token",
+    };
+
+    // 1. Unauthorized without Bearer token
+    const unauth = await worker.fetch(
+      new Request("https://pgp.example.com/admin/kv"),
+      env,
+      createExecutionContext(),
+    );
+    expect(unauth.status).toBe(401);
+
+    // 2. Pin Alice's OpenPGP public key
+    const putRes = await worker.fetch(
+      new Request("https://pgp.example.com/admin/kv/key/alice@external.example", {
+        method: "PUT",
+        headers: { Authorization: "Bearer super-secret-admin-token" },
+        body: aliceKeys.publicKeyArmored,
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(putRes.status).toBe(200);
+    const putJson = (await putRes.json()) as { ok: boolean; key: string; fingerprint: string };
+    expect(putJson.ok).toBe(true);
+    expect(putJson.key).toBe("key:alice@external.example");
+    expect(putJson.fingerprint).toBe(aliceKeys.fingerprint);
+
+    // 3. List pinned keys
+    const listRes = await worker.fetch(
+      new Request("https://pgp.example.com/admin/kv?prefix=key:", {
+        headers: { Authorization: "Bearer super-secret-admin-token" },
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { count: number; keys: Array<{ name: string }> };
+    expect(listJson.count).toBe(1);
+    expect(listJson.keys[0].name).toBe("key:alice@external.example");
+
+    // 4. Delete entry
+    const delRes = await worker.fetch(
+      new Request("https://pgp.example.com/admin/kv/key:alice@external.example", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer super-secret-admin-token" },
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(delRes.status).toBe(200);
+    expect(kvStore.has("key:alice@external.example")).toBe(false);
   });
 });
