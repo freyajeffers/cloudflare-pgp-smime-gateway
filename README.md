@@ -303,3 +303,16 @@ curl -X DELETE -H "Authorization: Bearer ${OUTBOUND_API_TOKEN}" "https://pgp.exa
 - **Per-Correspondent Policies & Household Onboarding**:
   - Override protocol or strict encryption per email or domain via `PUT /admin/kv/policy/<email-or-@domain>`.
   - Onboard additional household users (e.g., `member@pgp.family.example`) with `PUT /admin/kv/route/member@pgp.family.example`, `PUT /admin/kv/sender/member@family.example`, and per-user Wrangler secrets (`MEMBER_PGP_PRIVATE_KEY`, `MEMBER_PGP_PASSPHRASE`).
+
+
+## What's New in (Interoperability Hardening)
+
+- **Apple Mail Group Reply Protection**: Encrypted inbound group threads store `groupCc` in the short reply token (`r+<token>@`) and emit `X-PGP-Group-CC`, so hitting **Reply** in Apple Mail automatically replies encrypted to the full group with `Autocrypt-Gossip:` instead of leaking plaintext to `Cc:` on Reply-All.
+- **Echoed Banner Scrubbing on All Outbound Replies**: Strips `data-pgp-gateway-banner="1"` HTML blocks and plaintext gateway banners from quoted replies on both `r+<token>@` and `send@`.
+- **Proton Mail `.asc` Attachment Auto-Caching**: Automatically extracts and caches `application/pgp-keys` (`.asc`) attachments matching the sender's email (with TOFU mid-validity poisoning protection) so Proton custom-domain users without WKD can be replied to encrypted immediately.
+- **Protected Headers (`protected-headers="v1"`) on Email-Triggered Replies**: Injects `Subject:`, `From:`, `To:`, `Autocrypt-Gossip:`, and `; protected-headers="v1"` directly into `rawMimeEntityBase64` outbound replies from Apple Mail.
+- **Gmail & Enterprise S/MIME Hardening**:
+  - Checks X.509 `KeyUsage` (`2.5.29.15`) before caching inbound S/MIME certs, preventing `digitalSignature`-only dual-key enterprise certs from breaking outbound encryption (and scanning `signedData.certificates` for a matching encryption cert).
+  - Allows automatic TOFU renewal overwrite once a cached S/MIME cert has expired.
+  - Adds optional `smimeRsaPadding: "RSAES-PKCS1-v1_5"` per-correspondent policy fallback for legacy S/MIME gateways (default `"RSA-OAEP"`).
+- **Route Schema & Test Fixes**: Supports both `passphraseSecret` and `privateKeyPassphrase` secret-name pointers in KV route configs, and fixes unit test signatures/mocks.
